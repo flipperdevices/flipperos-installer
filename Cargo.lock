@@ -1209,6 +1209,7 @@ version = "0.1.0"
 dependencies = [
  "cursive",
  "edge-dhcp",
+ "flate2",
  "flipper-ui",
  "gpt",
  "libc",

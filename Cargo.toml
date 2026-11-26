@@ -57,6 +57,12 @@ ring = "0.17"
 # statvfs(3) for the free-space precheck before staging ~1 GiB of artifacts.
 # Already in the dependency graph via zstd-sys.
 libc = "0.2"
+# gzip decoding for small HTTP reads (the bundle index, manifests), which the
+# servers compress about 7x on request. Already compiled into the GUI build via
+# slint's PNG decoder, with the pure-Rust miniz_oxide backend. Deliberately not
+# ureq's `gzip` feature: that offers gzip on every request, multi-hundred-MB
+# pack downloads included, whose ranged resume needs identity bytes.
+flate2 = "1"
 
 # DHCP for the USB link (the `web` feature). Without its default `io` feature the
 # crate is sans-IO — packets in, packets out, plus the lease table — so it drags

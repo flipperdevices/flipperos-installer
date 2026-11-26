@@ -55,29 +55,60 @@ pub fn open(location: &str, source: &Source) -> Result<Box<dyn Read + Send>> {
     }
 }
 
-/// Open a byte stream for `location`, deciding from the location itself. For
-/// callers that have a URL-or-path string but no [`Source`] to go with it.
-pub fn open_at(location: &str) -> Result<Box<dyn Read + Send>> {
-    if is_url(location) {
-        Ok(Box::new(ResumingReader::start(location)?))
-    } else {
-        open_file(location)
-    }
-}
-
 fn open_file(path: &str) -> Result<Box<dyn Read + Send>> {
     let file = std::fs::File::open(path).map_err(|e| format!("open {path}: {e}"))?;
     Ok(Box::new(file))
 }
 
-/// Read a small object (a manifest, a layout file) fully into memory.
+/// Read a small object (a manifest, a layout file, the bundle index) fully into
+/// memory.
+///
+/// Over HTTP this offers gzip, which shrinks the JSON these reads fetch several
+/// times over, and does not resume: a ranged resume counts offsets in the encoded
+/// body, and a small read that drops is simply retried on the next Refresh.
 pub fn read_all(location: &str) -> Result<Vec<u8>> {
+    let reader = if is_url(location) {
+        open_small(location)?
+    } else {
+        open_file(location)?
+    };
+    read_capped(reader, MAX_SMALL_READ, location)
+}
+
+/// Read everything `reader` yields, up to `limit` bytes. The limit applies to the
+/// decoded stream, so a compressed body cannot inflate past it.
+fn read_capped(reader: impl Read, limit: u64, location: &str) -> Result<Vec<u8>> {
     let mut buf = Vec::new();
-    open_at(location)?
-        .take(MAX_SMALL_READ)
+    reader
+        .take(limit)
         .read_to_end(&mut buf)
         .map_err(|e| format!("read {location}: {e}"))?;
     Ok(buf)
+}
+
+/// GET a small object, offering gzip, and return its decoded body.
+fn open_small(url: &str) -> Result<Box<dyn Read + Send>> {
+    let resp = agent()
+        .get(url)
+        .set("Accept-Encoding", "gzip")
+        .call()
+        .map_err(|e| format!("GET {url}: {e}"))?;
+    let encoding = resp
+        .header("Content-Encoding")
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    decode(&encoding, resp.into_reader()).map_err(|e| format!("GET {url}: {e}"))
+}
+
+/// Undo a response's `Content-Encoding`. Only gzip is offered, so anything else
+/// is a server ignoring the request, and its bytes would not parse anyway.
+fn decode<R: Read + Send + 'static>(encoding: &str, body: R) -> Result<Box<dyn Read + Send>> {
+    match encoding {
+        "" | "identity" => Ok(Box::new(body)),
+        "gzip" | "x-gzip" => Ok(Box::new(flate2::read::GzDecoder::new(body))),
+        other => Err(format!("unsupported Content-Encoding '{other}'")),
+    }
 }
 
 /// Read and deserialize a small JSON object.
@@ -324,6 +355,36 @@ mod tests {
         let sha = Sha256::new();
         assert_eq!(verify(sha, None), Verdict::Unpublished);
         assert!(Verdict::Match.message("x").is_none());
+    }
+
+    fn gzip(data: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(data).unwrap();
+        enc.finish().unwrap()
+    }
+
+    #[test]
+    fn decodes_a_gzip_body_and_passes_identity_through() {
+        let data = br#"{"channels":[]}"#.repeat(100);
+        let body = decode("gzip", std::io::Cursor::new(gzip(&data))).unwrap();
+        assert_eq!(read_capped(body, MAX_SMALL_READ, "x").unwrap(), data);
+
+        let body = decode("", std::io::Cursor::new(data.clone())).unwrap();
+        assert_eq!(read_capped(body, MAX_SMALL_READ, "x").unwrap(), data);
+
+        assert!(decode("br", std::io::Cursor::new(Vec::new())).is_err());
+    }
+
+    #[test]
+    fn caps_the_decoded_size_not_the_encoded_one() {
+        // A megabyte of zeros compresses to about a kilobyte; the cap must stop
+        // the inflated stream, not the few bytes on the wire.
+        let data = vec![0u8; 1 << 20];
+        let packed = gzip(&data);
+        assert!(packed.len() < 4096);
+        let body = decode("gzip", std::io::Cursor::new(packed)).unwrap();
+        assert_eq!(read_capped(body, 1000, "x").unwrap().len(), 1000);
     }
 
     #[test]
