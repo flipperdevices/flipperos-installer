@@ -57,6 +57,9 @@ const MANIFEST: &str = "manifest.json";
 /// The index's file type for a bundle's own `*.tar.zst`, which also sits at the
 /// root of the build directory.
 const ARCHIVE_TYPE: &str = "bundle-archive";
+/// Top-level directories of a bucket copied onto removable media: the R2
+/// bucket's, and the retired GCS bucket's, which cards prepared earlier carry.
+const MIRROR_ROOTS: [&str; 2] = ["flipper-one", "bundles"];
 
 // --- listing ---------------------------------------------------------------
 
@@ -631,8 +634,8 @@ pub fn parse_profiles(spec: &str, build: &SnapshotBuild) -> Result<Vec<String>> 
 /// Find bundles on mounted removable media and at explicitly given paths.
 ///
 /// Probed per root, in order: an unpacked bundle at the root itself, unpacked
-/// bundles laid out like the bucket (`bundles/<channel>/<build>/`), and any
-/// `*.tar.zst`. Validating an archive is cheap: a bundle archive stores its
+/// bundles laid out like a bucket (`flipper-one/<channel>/<build>/`, or the
+/// older `bundles/<channel>/<build>/`), and any `*.tar.zst`. Validating an archive is cheap: a bundle archive stores its
 /// manifest as the first member, so only the head has to be decompressed.
 pub fn discover_local(
     paths: &[String],
@@ -656,12 +659,14 @@ pub fn discover_local(
         if let Some(r) = dir_ref(root) {
             out.push(with_channel(r, &label));
         }
-        // The bucket layout, mirrored onto a card.
-        let bundles_root = format!("{}/bundles", root.trim_end_matches('/'));
-        for channel in read_dirs(&bundles_root) {
-            for build in read_dirs(&format!("{bundles_root}/{channel}")) {
-                if let Some(r) = dir_ref(&format!("{bundles_root}/{channel}/{build}")) {
-                    out.push(with_channel(r, &label));
+        // A bucket layout, mirrored onto a card.
+        for top in MIRROR_ROOTS {
+            let bundles_root = format!("{}/{top}", root.trim_end_matches('/'));
+            for channel in read_dirs(&bundles_root) {
+                for build in read_dirs(&format!("{bundles_root}/{channel}")) {
+                    if let Some(r) = dir_ref(&format!("{bundles_root}/{channel}/{build}")) {
+                        out.push(with_channel(r, &label));
+                    }
                 }
             }
         }
@@ -1215,6 +1220,30 @@ mod tests {
             root: "/mnt/sd/bundle".to_string(),
         };
         assert_eq!(dir.join("/manifest.json"), "/mnt/sd/bundle/manifest.json");
+    }
+
+    #[test]
+    fn finds_bundles_mirrored_in_either_bucket_layout() {
+        let root = std::env::temp_dir().join("flipperos-bundle-mirrors");
+        let _ = std::fs::remove_dir_all(&root);
+        for (dir, number) in [("flipper-one/nightly/b-2", 2), ("bundles/nightly/b-1", 1)] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+            std::fs::write(
+                root.join(dir).join("manifest.json"),
+                format!(
+                    r#"{{"schema":1,"bundle":{{"name":"flipperone-update",
+                        "version":"v","build":{{"number":{number}}}}}}}"#
+                ),
+            )
+            .unwrap();
+        }
+        let media = [("/dev/sdz1".to_string(), root.to_string_lossy().into_owned())];
+
+        let found = discover_local(&[], &media, "/run/unused");
+        let _ = std::fs::remove_dir_all(&root);
+        let labels: Vec<&str> = found.iter().map(|r| r.dir.as_str()).collect();
+        assert_eq!(labels, ["v-2", "v-1"]);
+        assert!(found.iter().all(|r| r.channel == "media /dev/sdz1"));
     }
 
     #[test]

@@ -311,6 +311,8 @@ selected, so nothing depends on the shape of the directory name.
 A bundle can equally come from a local directory holding a `manifest.json`, or
 from a `*.tar.zst` — passed with `--bundle` or found on removable media, which
 the installer mounts read-only during discovery (`--no-automount` opts out).
+On media it also finds unpacked bundles copied with their bucket path,
+`flipper-one/<channel>/<build>/` (or the older `bundles/<channel>/<build>/`).
 A local archive is unpacked into the scratch directory before installing; a
 remote install never reads the archive, only the individual files its manifest
 lists and the operator's profile selection call for.
