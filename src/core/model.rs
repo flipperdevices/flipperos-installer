@@ -481,15 +481,15 @@ impl BundleLocation {
 }
 
 /// A listed bundle build directory, before its manifest has been read. Cheap:
-/// everything here comes from the listing, so browsing costs one request per
-/// level rather than one per build.
+/// everything here comes from the listing, so browsing costs no request per
+/// build.
 #[derive(Clone, Debug)]
 pub struct BundleRef {
     /// Stable id used by the UI and by [`Selection::bundle`], e.g.
     /// `nightly/20260812-83ddb68-15` or the path of a local bundle.
     pub id: String,
-    /// Channel path this build was listed under: `nightly`, `dev/alchark/topic`,
-    /// or `local` for a bundle found on media.
+    /// Channel this build was listed under, e.g. `nightly`, or `local` for a
+    /// bundle found on media.
     pub channel: String,
     /// Build directory name, which is also how the build is labelled.
     pub dir: String,
@@ -594,13 +594,10 @@ impl<T> Listing<T> {
 /// deep copy of every level.
 #[derive(Clone, Debug, Default)]
 pub struct CatalogCache {
-    /// Channel names offered by the bucket, in listing order.
+    /// Channel names offered by the bundle index, in index order.
     pub channels: Listing<String>,
-    /// Builds per channel path (`nightly`, `dev/alchark/topic`).
+    /// Builds per channel, newest first.
     pub builds: HashMap<String, Listing<BundleRef>>,
-    /// Intermediate levels of the `dev/` tree, keyed by their prefix path
-    /// (`dev` → usernames, `dev/alchark` → branch names).
-    pub dirs: HashMap<String, Listing<String>>,
     /// Bundles found on removable media or passed with `--bundle`.
     pub local: Listing<BundleRef>,
 }

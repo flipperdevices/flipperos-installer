@@ -288,23 +288,10 @@ fn parse_args() -> Result<Option<Args>, String> {
             "--server" => {
                 config.server_url = iter.next().ok_or("--server requires a URL argument")?;
             }
-            "--bundle-bucket" => {
-                config.bundle_bucket = iter
+            "--bundle-index" => {
+                config.bundle_index_url = iter
                     .next()
-                    .ok_or("--bundle-bucket requires a bucket name")?;
-            }
-            "--bundle-url" => {
-                config.bundle_base_url =
-                    iter.next().ok_or("--bundle-url requires a URL argument")?;
-            }
-            "--bundle-list-url" => {
-                config.bundle_list_url =
-                    Some(iter.next().ok_or("--bundle-list-url requires a URL")?);
-            }
-            "--bundle-prefix" => {
-                config.bundle_prefix = iter
-                    .next()
-                    .ok_or("--bundle-prefix requires a prefix argument")?;
+                    .ok_or("--bundle-index requires a URL argument")?;
             }
             // Repeatable: several local bundles can be offered at once.
             "--bundle" => {
@@ -389,10 +376,8 @@ FRONTEND (default: all compiled-in frontends, concurrently):\n\
     --both             Run both frontends against one shared installer state\n\
 \n\
 UPDATE BUNDLES (the default source):\n\
-    --bundle-bucket <N>   Bucket the bundles are published in\n\
-    --bundle-url <URL>    Base URL bundle files are served from\n\
-    --bundle-list-url <U> Object-listing endpoint (derived from the bucket)\n\
-    --bundle-prefix <P>   Prefix inside the bucket holding the channels\n\
+    --bundle-index <URL>  Index listing every published bundle and the URLs\n\
+                          its files are served from (directory.json)\n\
     --bundle <PATH>       Install from a local bundle directory or *.tar.zst\n\
                           (repeatable; also auto-discovered on removable media)\n\
     --fetch <MODE>        'verify-first' (default) checks every artifact against\n\

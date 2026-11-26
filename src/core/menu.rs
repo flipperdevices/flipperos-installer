@@ -17,8 +17,8 @@ use std::sync::Arc;
 use crate::core::model::*;
 use crate::core::{bundle, provision, Controller};
 
-/// Channels shown first, in this order, when the bucket lists them. Anything
-/// else the bucket publishes follows, alphabetically.
+/// Channels shown first, in this order, when the index lists them. Anything
+/// else the index publishes follows, alphabetically.
 const CHANNEL_ORDER: [&str; 4] = [
     "release",
     "release-candidate",
@@ -33,10 +33,8 @@ pub enum MenuKey {
     Root,
     /// Where to install from: channels, local bundles, or the custom flow.
     Source,
-    /// Bundle builds at a channel path (`nightly`, `dev/alchark/topic`).
+    /// Bundle builds in a channel (`nightly`).
     Builds(String),
-    /// An intermediate level of names (`dev` → users, `dev/alchark` → branches).
-    Dirs(String),
     /// Bundles found on removable media or given on the command line.
     Local,
     /// The legacy free-form flow: pick a U-Boot build, a boot menu build, a
@@ -80,9 +78,8 @@ pub enum Action {
 /// A blocking fetch a level needs before it can show anything real.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum LoadRequest {
-    Channels,
-    Builds(String),
-    Dirs(String),
+    /// The bundle index, which lists every channel and its builds at once.
+    Index,
     Local,
     /// Resolve the selected bundle's manifest.
     Bundle(String),
@@ -386,8 +383,7 @@ fn build(key: &MenuKey, state: &AppState) -> Level {
     match key {
         MenuKey::Root => root(state),
         MenuKey::Source => source(state),
-        MenuKey::Builds(path) => builds(state, path),
-        MenuKey::Dirs(path) => dirs(state, path),
+        MenuKey::Builds(channel) => builds(state, channel),
         MenuKey::Local => local(state),
         MenuKey::Custom => custom(state),
         MenuKey::Uboot => uboot(state),
@@ -466,18 +462,9 @@ fn source(state: &AppState) -> Level {
         .or_else(|| state.selected_bundle_ref().map(|r| r.channel.clone()));
 
     for name in ordered_channels(&state.catalog.channels.items) {
-        let is_dev = name == bundle::DEV_CHANNEL;
-        let key = if is_dev {
-            MenuKey::Dirs(name.clone())
-        } else {
-            MenuKey::Builds(name.clone())
-        };
-        // A dev bundle's channel is the full `dev/<user>/<branch>` path, so the
-        // channel row it came from is a prefix of it.
-        let is_current = matches!(&selected_channel,
-            Some(sel) if sel == &name || sel.starts_with(&format!("{name}/")));
+        let is_current = selected_channel.as_deref() == Some(name.as_str());
         items.push(
-            MenuItem::plain(channel_label(&name), Action::Open(key))
+            MenuItem::plain(channel_label(&name), Action::Open(MenuKey::Builds(name)))
                 .selected_if(is_current)
                 .with_icon(Icon::Network),
         );
@@ -502,9 +489,9 @@ fn source(state: &AppState) -> Level {
     );
 
     let mut level = level_of(MenuKey::Source, "Source", LevelKind::Menu, items);
-    level.load = Some(LoadRequest::Channels);
+    level.load = Some(LoadRequest::Index);
     level.can_refresh = true;
-    // Channels come from the bucket, so this level can be empty while loading.
+    // Channels come from the index, so this level can be empty while loading.
     if state.catalog.channels.items.is_empty() {
         if let Some(rows) = placeholder(&state.catalog.channels.state, "channels") {
             level.loading = state.catalog.channels.is_pending();
@@ -516,63 +503,25 @@ fn source(state: &AppState) -> Level {
     level
 }
 
-/// Bundle builds at a channel path.
-fn builds(state: &AppState, path: &str) -> Level {
-    let listing = state.catalog.builds.get(path);
+/// Bundle builds in a channel.
+fn builds(state: &AppState, channel: &str) -> Level {
+    let listing = state.catalog.builds.get(channel);
     let items = listing
         .map(|l| bundle_items(state, &l.items))
         .unwrap_or_default();
+    let title = channel_label(channel);
     let mut level = level_of(
-        MenuKey::Builds(path.to_string()),
-        &crumb_title(path),
+        MenuKey::Builds(channel.to_string()),
+        &title,
         LevelKind::SinglePick,
         items,
     );
-    level.crumb = format!("Source \u{203a} {}", crumb(path));
-    level.load = Some(LoadRequest::Builds(path.to_string()));
+    level.crumb = format!("Source \u{203a} {title}");
+    level.load = Some(LoadRequest::Index);
     level.can_refresh = true;
     let state_of = listing.map(|l| l.state.clone()).unwrap_or_default();
     if level.items.is_empty() {
         if let Some(rows) = placeholder(&state_of, "builds") {
-            level.items = rows;
-        }
-        level.loading = listing.map(|l| l.is_pending()).unwrap_or(true);
-    }
-    level
-}
-
-/// An intermediate level of the `dev/` tree.
-fn dirs(state: &AppState, path: &str) -> Level {
-    let listing = state.catalog.dirs.get(path);
-    let items: Vec<MenuItem> = listing
-        .map(|l| {
-            l.items
-                .iter()
-                .map(|name| {
-                    let child = format!("{path}/{name}");
-                    let key = if bundle::is_dev_leaf(&child) {
-                        MenuKey::Builds(child)
-                    } else {
-                        MenuKey::Dirs(child)
-                    };
-                    MenuItem::plain(name.clone(), Action::Open(key))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let mut level = level_of(
-        MenuKey::Dirs(path.to_string()),
-        &crumb_title(path),
-        LevelKind::Menu,
-        items,
-    );
-    level.crumb = format!("Source \u{203a} {}", crumb(path));
-    level.load = Some(LoadRequest::Dirs(path.to_string()));
-    level.can_refresh = true;
-    let state_of = listing.map(|l| l.state.clone()).unwrap_or_default();
-    if level.items.is_empty() {
-        if let Some(rows) = placeholder(&state_of, "entries") {
             level.items = rows;
         }
         level.loading = listing.map(|l| l.is_pending()).unwrap_or(true);
@@ -985,28 +934,7 @@ fn ordered_channels(names: &[String]) -> Vec<String> {
     known
 }
 
-/// `dev/alchark/topic` → `Dev › alchark › topic`.
-fn crumb(path: &str) -> String {
-    let mut segments = path.trim_matches('/').split('/');
-    let channel = segments.next().map(channel_label).unwrap_or_default();
-    std::iter::once(channel)
-        .chain(segments.map(title_case))
-        .collect::<Vec<_>>()
-        .join(" \u{203a} ")
-}
-
-/// The last segment of a path, for a heading tab that has to fit 256 px.
-fn crumb_title(path: &str) -> String {
-    let path = path.trim_matches('/');
-    match path.split_once('/') {
-        // Below a channel the tail is a user or a branch name, not a channel.
-        Some((_, tail)) => title_case(tail.rsplit('/').next().unwrap_or(tail)),
-        None => channel_label(path),
-    }
-}
-
-/// A channel's label: `release-candidate` → `Release candidate`. Only a channel
-/// name joins words with a hyphen; a dev branch name is shown as it is.
+/// A channel's label: `release-candidate` → `Release candidate`.
 fn channel_label(name: &str) -> String {
     title_case(name.replace('-', " "))
 }
@@ -1234,7 +1162,7 @@ mod tests {
                 channel: "nightly".into(),
                 dir: (*dir).into(),
                 location: BundleLocation::Remote {
-                    base: format!("https://u.invalid/bundles/nightly/{dir}/"),
+                    base: format!("https://u.invalid/flipper-one/nightly/{dir}/"),
                 },
                 source: Source::Server,
                 archive: None,
@@ -1434,7 +1362,7 @@ mod tests {
         assert_eq!(level.items.len(), 1);
         assert_eq!(level.items[0].action, Action::Inert);
         assert!(level.items[0].text.contains("loading"));
-        assert_eq!(level.load, Some(LoadRequest::Builds("nightly".into())));
+        assert_eq!(level.load, Some(LoadRequest::Index));
     }
 
     #[test]
@@ -1490,37 +1418,25 @@ mod tests {
     }
 
     #[test]
-    fn dev_levels_drill_until_the_builds_level() {
+    fn the_dev_channel_opens_straight_onto_its_builds() {
         let mut s = state();
-        let mut catalog = CatalogCache::default();
-        catalog.dirs.insert(
-            "dev".into(),
-            Listing {
-                items: vec!["alchark".into()],
+        s.catalog = Arc::new(CatalogCache {
+            channels: Listing {
+                items: vec!["dev".into()],
                 state: LoadState::Loaded,
             },
-        );
-        catalog.dirs.insert(
-            "dev/alchark".into(),
-            Listing {
-                items: vec!["topic".into()],
-                state: LoadState::Loaded,
-            },
-        );
-        s.catalog = Arc::new(catalog);
-
-        let users = build(&MenuKey::Dirs("dev".into()), &s);
+            ..CatalogCache::default()
+        });
+        let source = build(&MenuKey::Source, &s);
         assert_eq!(
-            users.items[0].action,
-            Action::Open(MenuKey::Dirs("dev/alchark".into()))
+            source.items[0].action,
+            Action::Open(MenuKey::Builds("dev".into()))
         );
-        let branches = build(&MenuKey::Dirs("dev/alchark".into()), &s);
-        // One level deeper the children are builds, not more names.
-        assert_eq!(
-            branches.items[0].action,
-            Action::Open(MenuKey::Builds("dev/alchark/topic".into()))
-        );
-        assert_eq!(branches.crumb, "Source \u{203a} Dev \u{203a} Alchark");
+        let dev = build(&MenuKey::Builds("dev".into()), &s);
+        assert_eq!(dev.crumb, "Source \u{203a} Dev");
+        // Every channel level waits on the one index fetch.
+        assert_eq!(dev.load, Some(LoadRequest::Index));
+        assert_eq!(source.load, Some(LoadRequest::Index));
     }
 
     #[test]
@@ -1576,11 +1492,6 @@ mod tests {
         assert_eq!(
             build(&MenuKey::Builds("release-candidate".into()), &s).title,
             "Release candidate"
-        );
-        // A dev branch name is not a slug: its hyphens stay.
-        assert_eq!(
-            crumb("dev/alchark/fix-ufs"),
-            "Dev \u{203a} Alchark \u{203a} Fix-ufs"
         );
     }
 

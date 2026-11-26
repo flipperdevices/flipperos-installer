@@ -1,12 +1,11 @@
 //! Update bundles: one artifact set that pins a U-Boot build and a rootfs build
 //! together, described by a `manifest.json` with a digest for every file.
 //!
-//! Layout in the bucket:
-//! ```text
-//! <prefix>/<channel>/<build>/manifest.json      channel = release | release-candidate | nightly
-//! <prefix>/dev/<user>/<branch>/<build>/…        same per-build contents
-//! ```
-//! and inside a build directory:
+//! Published bundles are listed by the update indexer's `directory.json`: every
+//! channel (`release`, `release-candidate`, `nightly`, `dev`), every version in
+//! it, and the URL of every file. The installer takes from it only where each
+//! build directory is, and leaves everything else to that build's manifest.
+//! Inside a build directory:
 //! ```text
 //! u-boot/<board>/u-boot-rockchip.bin
 //! boot-menu/<board>/bootmenu-falcon.itb        UFS targets only
@@ -17,10 +16,10 @@
 //! <name>-<version>-<channel>-<n>.tar.zst        the same tree as one archive
 //! ```
 //!
-//! Browsing costs one request per level: the object store lists sub-prefixes, and
-//! a build directory is recognised by holding a `manifest.json`. Nothing here
-//! parses a build number out of a directory name — the name is the label, and the
-//! real build metadata comes from the manifest once a bundle is selected.
+//! Browsing costs one request in all: the index is fetched once per Refresh and
+//! fills every channel. Nothing here parses a build number out of a directory
+//! name — the name is the label, and the real build metadata comes from the
+//! manifest once a bundle is selected.
 //!
 //! A bundle resolves to exactly one [`UbootBuild`] and one fully-loaded
 //! [`SnapshotBuild`], so the install pipeline consumes it the same way it
@@ -50,197 +49,143 @@ const RECOVERY_IMAGE: &str = "recovery-falcon.itb";
 const MCU_DIR: &str = "mcu";
 /// Directory inside a bundle that holds the profile packs and the `/home` seed.
 const PACKS_DIR: &str = "profile-packs";
-/// Channel that holds per-developer topic branches rather than build dirs.
+/// Channel of builds from per-developer topic branches, which is never picked
+/// automatically.
 pub const DEV_CHANNEL: &str = "dev";
-/// How deep the `dev/<user>/<branch>` tree goes before its children are builds.
-const DEV_DEPTH: usize = 3;
-
-/// Where bundles are listed and downloaded from.
-#[derive(Clone, Debug)]
-pub struct Repo {
-    /// Object-listing endpoint, e.g.
-    /// `https://storage.googleapis.com/storage/v1/b/<bucket>/o`. The public
-    /// object host serves files but cannot list directories, which is why this is
-    /// separate from [`Self::base_url`].
-    pub list_url: String,
-    /// Base URL objects are served from, without a trailing slash.
-    pub base_url: String,
-    /// Prefix inside the bucket holding the channels, without slashes.
-    pub prefix: String,
-}
-
-impl Repo {
-    /// Full object prefix of a path below the bundle root (no trailing slash).
-    fn prefix_of(&self, path: &str) -> String {
-        let path = path.trim_matches('/');
-        if path.is_empty() {
-            self.prefix.clone()
-        } else {
-            format!("{}/{path}", self.prefix)
-        }
-    }
-
-    /// URL a path below the bundle root is served from.
-    fn url_of(&self, path: &str) -> String {
-        format!("{}/{}", self.base_url, self.prefix_of(path))
-    }
-}
+/// A bundle's manifest, at the root of its build directory.
+const MANIFEST: &str = "manifest.json";
+/// The index's file type for a bundle's own `*.tar.zst`, which also sits at the
+/// root of the build directory.
+const ARCHIVE_TYPE: &str = "bundle-archive";
 
 // --- listing ---------------------------------------------------------------
 
-/// A page of an object listing. A prefix with no children yields `{}` — neither
-/// key present — so both must default.
-#[derive(Debug, Default, Deserialize)]
-struct ListPage {
-    #[serde(default)]
-    prefixes: Vec<String>,
-    #[serde(default)]
-    items: Vec<ListItem>,
-    #[serde(default, rename = "nextPageToken")]
-    next_page_token: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ListItem {
-    name: String,
-}
-
-/// What a listing found directly under one prefix.
-#[derive(Debug, Default)]
-struct Children {
-    /// Names of the immediate sub-directories.
-    dirs: Vec<String>,
-    /// Names of the immediate files.
-    files: Vec<String>,
-}
-
-impl Children {
-    /// A directory holding a `manifest.json` is a bundle build directory.
-    fn is_build_dir(&self) -> bool {
-        self.files.iter().any(|f| f == "manifest.json")
-    }
-}
-
-/// Percent-encode the characters that matter in a query parameter.
-fn encode(value: &str) -> String {
-    let mut out = String::with_capacity(value.len() + 8);
-    for b in value.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char)
-            }
-            _ => out.push_str(&format!("%{b:02X}")),
-        }
-    }
-    out
-}
-
-/// List the immediate children of a path below the bundle root.
-fn children(repo: &Repo, path: &str) -> Result<Children> {
-    let prefix = format!("{}/", repo.prefix_of(path));
-    let mut out = Children::default();
-    let mut token: Option<String> = None;
-
-    loop {
-        let mut url = format!(
-            "{}?prefix={}&delimiter=%2F&fields=prefixes,items(name),nextPageToken",
-            repo.list_url,
-            encode(&prefix)
-        );
-        if let Some(t) = &token {
-            url.push_str(&format!("&pageToken={}", encode(t)));
-        }
-        let page: ListPage = fetch::json(&url)?;
-
-        for p in &page.prefixes {
-            if let Some(name) = p
-                .strip_prefix(&prefix)
-                .map(|s| s.trim_end_matches('/'))
-                .filter(|s| !s.is_empty())
-            {
-                out.dirs.push(name.to_string());
-            }
-        }
-        for item in &page.items {
-            if let Some(name) = item
-                .name
-                .strip_prefix(&prefix)
-                .filter(|s| !s.is_empty() && !s.contains('/'))
-            {
-                out.files.push(name.to_string());
-            }
-        }
-
-        match page.next_page_token {
-            Some(t) => token = Some(t),
-            None => break,
-        }
-    }
-    Ok(out)
-}
-
-/// The channels published in the bucket, in listing order.
-pub fn channels(repo: &Repo) -> Result<Vec<String>> {
-    Ok(children(repo, "")?.dirs)
-}
-
-/// Sub-directory names of an intermediate level of the `dev/` tree (usernames
-/// under `dev`, branch names under `dev/<user>`), newest-looking first.
-pub fn dirs(repo: &Repo, path: &str) -> Result<Vec<String>> {
-    let mut names = children(repo, path)?.dirs;
-    names.sort_by(|a, b| b.cmp(a));
-    Ok(names)
-}
-
-/// The bundle builds under a channel path (`nightly`, `dev/alchark/topic`),
-/// newest first.
+/// The update indexer's `directory.json`: every published version of every
+/// channel, with the URL of each of its files.
 ///
-/// Ordering is by directory name, descending. The trailing build number in a
-/// directory name is deliberately *not* parsed: it is not part of the published
-/// contract, so nothing here depends on it.
-pub fn builds(repo: &Repo, path: &str) -> Result<Vec<BundleRef>> {
-    let listing = children(repo, path)?;
-    let mut out: Vec<BundleRef> = listing
-        .dirs
-        .iter()
-        .map(|dir| remote_ref(repo, path, dir))
-        .collect();
-    out.sort_by(|a, b| b.dir.cmp(&a.dir));
-    Ok(out)
+/// Only what locating a build directory needs is read. Every key defaults, so
+/// the indexer can add to the format without breaking the installer.
+#[derive(Debug, Default, Deserialize)]
+pub struct Index {
+    #[serde(default)]
+    channels: Vec<IndexChannel>,
 }
 
-fn remote_ref(repo: &Repo, channel: &str, dir: &str) -> BundleRef {
-    let channel = channel.trim_matches('/').to_string();
+#[derive(Debug, Default, Deserialize)]
+struct IndexChannel {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    versions: Vec<IndexVersion>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct IndexVersion {
+    /// When the version was published, in Unix seconds.
+    #[serde(default)]
+    timestamp: i64,
+    #[serde(default)]
+    files: Vec<IndexFile>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct IndexFile {
+    #[serde(default)]
+    url: String,
+    #[serde(default, rename = "type")]
+    kind: String,
+}
+
+impl IndexVersion {
+    /// URL of this version's build directory, with a trailing slash.
+    ///
+    /// That is where its manifest is, when the index lists one. Until it does,
+    /// it is where the bundle's archive is, which the bundle keeps at its root
+    /// next to the manifest.
+    fn root(&self) -> Option<String> {
+        let manifest = self
+            .files
+            .iter()
+            .filter(|f| f.url.ends_with(&format!("/{MANIFEST}")))
+            .min_by_key(|f| f.url.len());
+        let file = manifest.or_else(|| self.files.iter().find(|f| f.kind == ARCHIVE_TYPE))?;
+        if !fetch::is_url(&file.url) {
+            return None;
+        }
+        let (dir, _) = file.url.rsplit_once('/')?;
+        Some(format!("{dir}/"))
+    }
+}
+
+impl Index {
+    /// The channel ids, in index order.
+    pub fn channels(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for c in &self.channels {
+            if !c.id.is_empty() && !out.contains(&c.id) {
+                out.push(c.id.clone());
+            }
+        }
+        out
+    }
+
+    fn versions<'a>(&'a self, channel: &'a str) -> impl Iterator<Item = &'a IndexVersion> {
+        self.channels
+            .iter()
+            .filter(move |c| c.id == channel)
+            .flat_map(|c| &c.versions)
+    }
+
+    /// The builds in a channel, newest first.
+    ///
+    /// Ordering is by publish time, not directory name: a directory name starts
+    /// with the version, and a dated nightly-style version sorts above a newer
+    /// `0.1.0` one by name. A version whose build directory cannot be told is
+    /// left out, and counted by [`Self::unplaced`].
+    pub fn builds(&self, channel: &str) -> Vec<BundleRef> {
+        let mut versions: Vec<&IndexVersion> = self.versions(channel).collect();
+        versions.sort_by_key(|v| std::cmp::Reverse(v.timestamp));
+        let mut out: Vec<BundleRef> = Vec::new();
+        for root in versions.iter().filter_map(|v| v.root()) {
+            let r = remote_ref(channel, &root);
+            if !out.iter().any(|o| o.id == r.id) {
+                out.push(r);
+            }
+        }
+        out
+    }
+
+    /// How many versions of a channel list neither a manifest nor an archive to
+    /// find their build directory by.
+    pub fn unplaced(&self, channel: &str) -> usize {
+        self.versions(channel)
+            .filter(|v| v.root().is_none())
+            .count()
+    }
+}
+
+/// Fetch the bundle index.
+pub fn index(url: &str) -> Result<Index> {
+    fetch::json(url)
+}
+
+/// A reference to the build directory at `root`, a URL ending in a slash.
+fn remote_ref(channel: &str, root: &str) -> BundleRef {
+    let dir = root
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or(root)
+        .to_string();
     BundleRef {
         id: format!("{channel}/{dir}"),
+        channel: channel.to_string(),
+        dir,
         location: BundleLocation::Remote {
-            base: format!("{}/", repo.url_of(&format!("{channel}/{dir}"))),
+            base: root.to_string(),
         },
-        channel,
-        dir: dir.to_string(),
         source: Source::Server,
         archive: None,
-    }
-}
-
-/// Whether a path inside the `dev/` tree is deep enough that its children are
-/// build directories rather than another level of names.
-///
-/// A structural shortcut that keeps browsing to one request per level; use
-/// [`level_holds_builds`] to ask the bucket instead when the layout is unknown.
-pub fn is_dev_leaf(path: &str) -> bool {
-    path.trim_matches('/').split('/').count() >= DEV_DEPTH
-}
-
-/// Ask the bucket whether the children of `path` are build directories.
-///
-/// Costs one extra listing, and is only used when drilling in, so browsing never
-/// walks the whole `dev/` tree.
-pub fn level_holds_builds(repo: &Repo, path: &str) -> Result<bool> {
-    let listing = children(repo, path)?;
-    match listing.dirs.first() {
-        None => Ok(true),
-        Some(first) => Ok(children(repo, &format!("{path}/{first}"))?.is_build_dir()),
     }
 }
 
@@ -831,101 +776,120 @@ mod tests {
     /// and three sourcestamps. Sizes and digests are the published ones.
     const MANIFEST: &str = include_str!("testdata/bundle-manifest.json");
 
-    fn repo() -> Repo {
-        Repo {
-            list_url: "https://storage.invalid/storage/v1/b/bkt/o".to_string(),
-            base_url: "https://update.invalid".to_string(),
-            prefix: "bundles".to_string(),
-        }
+    /// A real `directory.json` from the update indexer, trimmed to a few
+    /// versions per channel and a few files per version. One nightly version
+    /// also lists its manifest, as the indexer is due to, and one release
+    /// version lists neither a manifest nor an archive.
+    const INDEX: &str = include_str!("testdata/bundle-index.json");
+
+    /// A remote nightly build, as the index would describe it.
+    fn nightly(dir: &str) -> BundleRef {
+        remote_ref(
+            "nightly",
+            &format!("https://update.invalid/flipper-one/nightly/{dir}/"),
+        )
     }
 
     fn parse(json: &str) -> Manifest {
         serde_json::from_str(json).expect("manifest parses")
     }
 
-    #[test]
-    fn empty_prefix_listing_has_no_keys() {
-        // A prefix with no children really does come back as `{}`.
-        let page: ListPage = serde_json::from_str("{}").unwrap();
-        assert!(page.prefixes.is_empty());
-        assert!(page.items.is_empty());
-        assert!(page.next_page_token.is_none());
+    fn index() -> Index {
+        serde_json::from_str(INDEX).expect("index parses")
+    }
+
+    fn dirs(refs: &[BundleRef]) -> Vec<&str> {
+        refs.iter().map(|r| r.dir.as_str()).collect()
     }
 
     #[test]
-    fn parses_a_listing_page() {
-        let page: ListPage = serde_json::from_str(
-            r#"{"kind":"storage#objects",
-                "prefixes":["bundles/nightly/20260812-83ddb68-15/"],
-                "items":[{"name":"bundles/nightly/manifest.json","size":"1"}],
-                "nextPageToken":"tok"}"#,
-        )
-        .unwrap();
-        assert_eq!(page.prefixes.len(), 1);
-        assert_eq!(page.items[0].name, "bundles/nightly/manifest.json");
-        assert_eq!(page.next_page_token.as_deref(), Some("tok"));
-    }
-
-    #[test]
-    fn recognises_a_build_directory_by_its_manifest() {
-        let build = Children {
-            dirs: vec!["u-boot".into(), "profile-packs".into()],
-            files: vec!["manifest.json".into(), "SHA256SUMS".into()],
-        };
-        assert!(build.is_build_dir());
-        let level = Children {
-            dirs: vec!["alchark".into()],
-            files: vec![],
-        };
-        assert!(!level.is_build_dir());
-    }
-
-    #[test]
-    fn sorts_builds_by_name_descending() {
-        let repo = repo();
-        let mut refs: Vec<BundleRef> = ["20260807-83ddb68-8", "20260812-83ddb68-15", "83ddb68-7"]
-            .iter()
-            .map(|d| remote_ref(&repo, "nightly", d))
-            .collect();
-        refs.sort_by(|a, b| b.dir.cmp(&a.dir));
-        let names: Vec<&str> = refs.iter().map(|r| r.dir.as_str()).collect();
-        // Plain name ordering, so no build number is parsed out of the name. An
-        // undated directory therefore sorts above the dated ones.
+    fn lists_the_channels_in_index_order() {
         assert_eq!(
-            names,
-            ["83ddb68-7", "20260812-83ddb68-15", "20260807-83ddb68-8"]
+            index().channels(),
+            ["release", "release-candidate", "nightly", "dev"]
         );
     }
 
     #[test]
-    fn builds_urls_from_the_bucket_prefix() {
-        let repo = repo();
-        let r = remote_ref(&repo, "nightly", "20260812-83ddb68-15");
-        assert_eq!(r.id, "nightly/20260812-83ddb68-15");
+    fn sorts_builds_by_publish_time() {
+        // Listed oldest first here, and the older one sorts above by name.
+        let release = index().builds("release");
+        assert_eq!(
+            dirs(&release),
+            ["0.1.0-3-gbc5aaa3-144", "20261113-f35d2eb-141"]
+        );
+    }
+
+    #[test]
+    fn locates_a_build_by_its_archive() {
+        let release = index().builds("release");
+        let r = &release[0];
+        assert_eq!(r.id, "release/0.1.0-3-gbc5aaa3-144");
+        assert_eq!(r.channel, "release");
+        assert_eq!(r.source, Source::Server);
         assert_eq!(
             r.location.manifest(),
-            "https://update.invalid/bundles/nightly/20260812-83ddb68-15/manifest.json"
+            "https://update.invalid/bundles/release/0.1.0-3-gbc5aaa3-144/manifest.json"
         );
-        // A dev build sits deeper, but is addressed the same way.
-        let dev = remote_ref(&repo, "dev/alchark/topic", "20260812-abc1234-3");
-        assert_eq!(dev.id, "dev/alchark/topic/20260812-abc1234-3");
         assert_eq!(
-            dev.location.join("profile-packs/x.zst"),
-            "https://update.invalid/bundles/dev/alchark/topic/20260812-abc1234-3/profile-packs/x.zst"
+            r.location.join("u-boot/flipper-one/u-boot-rockchip.bin"),
+            "https://update.invalid/bundles/release/0.1.0-3-gbc5aaa3-144/u-boot/flipper-one/u-boot-rockchip.bin"
         );
     }
 
     #[test]
-    fn encodes_query_values() {
-        assert_eq!(encode("bundles/dev/"), "bundles%2Fdev%2F");
-        assert_eq!(encode("a-b_c.d~e"), "a-b_c.d~e");
+    fn a_listed_manifest_wins_over_the_archive() {
+        // The index's manifest sits on another host than the archive, so which
+        // one the build directory came from shows.
+        let nightly = index().builds("nightly");
+        assert_eq!(
+            nightly[0].location.manifest(),
+            "https://r2.invalid/flipper-one/nightly/20261126-71d7136-158/manifest.json"
+        );
+        assert!(nightly[1]
+            .location
+            .manifest()
+            .starts_with("https://update.invalid/bundles/nightly/"));
+    }
+
+    #[test]
+    fn dev_builds_of_one_version_stay_apart() {
+        // Every dev build here is version `0.1.0`, from different branches.
+        let dev = index().builds("dev");
+        assert_eq!(dirs(&dev), ["0.1.0-143", "0.1.0-142", "0.1.0-140"]);
+        assert_eq!(dev[2].id, "dev/0.1.0-140");
+        assert!(dev[2]
+            .location
+            .manifest()
+            .ends_with("/dev/unknown/refs-pull-3-head/0.1.0-140/manifest.json"));
+    }
+
+    #[test]
+    fn leaves_out_a_version_it_cannot_place() {
+        let index = index();
+        assert_eq!(index.builds("release").len(), 2);
+        assert_eq!(index.unplaced("release"), 1);
+        assert_eq!(index.unplaced("nightly"), 0);
+        assert!(index.builds("no-such-channel").is_empty());
+    }
+
+    #[test]
+    fn an_index_parses_with_keys_missing_or_added() {
+        let index: Index = serde_json::from_str("{}").unwrap();
+        assert!(index.channels().is_empty());
+        let index: Index = serde_json::from_str(
+            r#"{"channels":[{"id":"nightly","new":1,"versions":[{"files":[
+                {"url":"https://u.invalid/n/b/x.tar.zst","type":"bundle-archive","size":3}
+              ]}]}],"generated":"now"}"#,
+        )
+        .unwrap();
+        assert_eq!(dirs(&index.builds("nightly")), ["b"]);
     }
 
     #[test]
     fn resolves_a_manifest_into_a_pinned_pair() {
         let manifest = parse(MANIFEST);
-        let repo = repo();
-        let reference = remote_ref(&repo, "nightly", "20260812-83ddb68-15");
+        let reference = nightly("20260812-83ddb68-15");
         let bundle = resolve(
             &reference,
             &reference.location,
@@ -1068,8 +1032,7 @@ mod tests {
         manifest
             .files
             .retain(|f| !f.path.starts_with("u-boot/generic/"));
-        let repo = repo();
-        let reference = remote_ref(&repo, "nightly", "x");
+        let reference = nightly("x");
         let err = resolve(
             &reference,
             &reference.location,
@@ -1090,8 +1053,7 @@ mod tests {
         manifest
             .files
             .retain(|f| !f.path.starts_with("boot-menu/") && !f.path.starts_with("recovery/"));
-        let repo = repo();
-        let reference = remote_ref(&repo, "nightly", "x");
+        let reference = nightly("x");
         let bundle = resolve(
             &reference,
             &reference.location,
@@ -1113,8 +1075,7 @@ mod tests {
             !f.path.starts_with("boot-menu/flipper-one/")
                 && !f.path.starts_with("recovery/flipper-one/")
         });
-        let repo = repo();
-        let reference = remote_ref(&repo, "nightly", "x");
+        let reference = nightly("x");
         let bundle = resolve(
             &reference,
             &reference.location,
@@ -1132,8 +1093,7 @@ mod tests {
         // One board takes either image depending on its revision, so the image
         // follows the target the kernel reports rather than the board directory.
         let manifest = parse(MANIFEST);
-        let repo = repo();
-        let reference = remote_ref(&repo, "nightly", "x");
+        let reference = nightly("x");
         for (target, size, digest) in [
             (
                 "f1",
@@ -1170,8 +1130,7 @@ mod tests {
     #[test]
     fn no_mcu_target_or_no_image_for_it_means_no_mcu_firmware() {
         let manifest = parse(MANIFEST);
-        let repo = repo();
-        let reference = remote_ref(&repo, "nightly", "x");
+        let reference = nightly("x");
         // A board whose revision the kernel does not know has no target at all.
         let bundle = resolve(
             &reference,
@@ -1198,8 +1157,7 @@ mod tests {
     fn missing_minimal_pack_is_an_error() {
         let mut manifest = parse(MANIFEST);
         manifest.files.retain(|f| !f.path.contains("Minimal"));
-        let repo = repo();
-        let reference = remote_ref(&repo, "nightly", "x");
+        let reference = nightly("x");
         let err = resolve(
             &reference,
             &reference.location,
@@ -1243,27 +1201,20 @@ mod tests {
     #[test]
     fn joins_locations_without_doubling_slashes() {
         let remote = BundleLocation::Remote {
-            base: "https://update.invalid/bundles/nightly/b/".to_string(),
+            base: "https://update.invalid/flipper-one/nightly/b/".to_string(),
         };
         assert_eq!(
             remote.join("profile-packs/x.zst"),
-            "https://update.invalid/bundles/nightly/b/profile-packs/x.zst"
+            "https://update.invalid/flipper-one/nightly/b/profile-packs/x.zst"
         );
         assert_eq!(
             remote.manifest(),
-            "https://update.invalid/bundles/nightly/b/manifest.json"
+            "https://update.invalid/flipper-one/nightly/b/manifest.json"
         );
         let dir = BundleLocation::Dir {
             root: "/mnt/sd/bundle".to_string(),
         };
         assert_eq!(dir.join("/manifest.json"), "/mnt/sd/bundle/manifest.json");
-    }
-
-    #[test]
-    fn bounds_the_dev_walk() {
-        assert!(!is_dev_leaf("dev"));
-        assert!(!is_dev_leaf("dev/alchark"));
-        assert!(is_dev_leaf("dev/alchark/topic"));
     }
 
     #[test]
@@ -1333,8 +1284,7 @@ mod tests {
     #[test]
     fn parses_a_profile_selection() {
         let manifest = parse(MANIFEST);
-        let repo = repo();
-        let reference = remote_ref(&repo, "nightly", "20260812-83ddb68-15");
+        let reference = nightly("20260812-83ddb68-15");
         let bundle = resolve(
             &reference,
             &reference.location,

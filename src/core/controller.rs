@@ -23,16 +23,9 @@ pub struct Config {
     /// Base URL of the image server holding the two-level U-Boot / rootfs
     /// catalog. Only used for *custom development build* installs.
     pub server_url: String,
-    /// Bucket the update bundles are published in. Its listing API is what makes
-    /// the channel / build hierarchy browsable.
-    pub bundle_bucket: String,
-    /// Listing endpoint. Derived from [`Self::bundle_bucket`] unless overridden.
-    pub bundle_list_url: Option<String>,
-    /// Base URL bundle objects are served from. The public host serves objects
-    /// but cannot list directories, hence the separate listing endpoint.
-    pub bundle_base_url: String,
-    /// Prefix inside the bucket that holds the channels.
-    pub bundle_prefix: String,
+    /// The update indexer's `directory.json`, which lists every published bundle
+    /// and where its files are served from.
+    pub bundle_index_url: String,
     /// Explicit local bundles: an unpacked directory or a `*.tar.zst`.
     pub bundle_paths: Vec<String>,
     /// Scratch directory for verified artifacts and unpacked archives.
@@ -69,10 +62,8 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             server_url: "https://dl-linux-images.flipp.dev".to_string(),
-            bundle_bucket: "flipper-dev-update-server-euw1-dev".to_string(),
-            bundle_list_url: None,
-            bundle_base_url: "https://update.flipper.net.flipp.dev".to_string(),
-            bundle_prefix: "bundles".to_string(),
+            bundle_index_url: "https://indexer.flipper.net.flipp.dev/flipper-one/directory.json"
+                .to_string(),
             bundle_paths: Vec::new(),
             cache_dir: "/run/flipperos-cache".to_string(),
             keep_cache: false,
@@ -85,22 +76,6 @@ impl Default for Config {
             ufs_reprovision: false,
             kms_device: String::new(),
             debug_keys: false,
-        }
-    }
-}
-
-impl Config {
-    /// The bundle repository these settings describe.
-    pub fn repo(&self) -> bundle::Repo {
-        bundle::Repo {
-            list_url: self.bundle_list_url.clone().unwrap_or_else(|| {
-                format!(
-                    "https://storage.googleapis.com/storage/v1/b/{}/o",
-                    self.bundle_bucket
-                )
-            }),
-            base_url: self.bundle_base_url.trim_end_matches('/').to_string(),
-            prefix: self.bundle_prefix.trim_matches('/').to_string(),
         }
     }
 }
@@ -516,7 +491,7 @@ impl Controller {
 
         // Bundles first: they are the default source, so the operator sees
         // something usable before the legacy catalog has been walked.
-        self.load_channels();
+        self.load_index();
         self.load_local();
         self.refresh_catalog();
 
@@ -536,7 +511,7 @@ impl Controller {
                 .find(|c| c.as_str() != bundle::DEV_CHANNEL)
                 .cloned()
             {
-                self.load_builds(&channel);
+                // The index has already filled every channel's builds.
                 let newest = self
                     .snapshot()
                     .catalog
@@ -749,9 +724,7 @@ impl Controller {
         let this = Arc::clone(self);
         std::thread::spawn(move || {
             match &req {
-                LoadRequest::Channels => this.load_channels(),
-                LoadRequest::Builds(path) => this.load_builds(path),
-                LoadRequest::Dirs(path) => this.load_dirs(path),
+                LoadRequest::Index => this.load_index(),
                 LoadRequest::Local => this.load_local(),
                 LoadRequest::Bundle(id) => this.load_bundle(id),
                 LoadRequest::UbootContents(id) => this.load_uboot_contents(id),
@@ -787,90 +760,75 @@ impl Controller {
         });
     }
 
-    /// List the channels published in the bucket.
-    fn load_channels(&self) {
-        self.begin_listing(|c| &mut c.channels.state);
-        let repo = self.config.repo();
-        match bundle::channels(&repo) {
-            Ok(names) => {
-                self.log(format!("update channels: {}", names.join(", ")));
-                self.update(|s| {
-                    let cache = Arc::make_mut(&mut s.catalog);
-                    cache.channels = Listing {
-                        items: names,
-                        state: LoadState::Loaded,
-                    };
-                });
-            }
-            Err(e) => {
-                self.log(format!("listing update channels: {e}"));
-                self.update(|s| {
-                    let cache = Arc::make_mut(&mut s.catalog);
-                    cache.channels.state = LoadState::Failed(e);
-                });
-            }
-        }
-    }
-
-    /// List the bundle builds under a channel path.
-    fn load_builds(&self, path: &str) {
-        let key = path.to_string();
+    /// Fetch the bundle index and list every channel and its builds from it.
+    fn load_index(&self) {
         self.update(|s| {
             let cache = Arc::make_mut(&mut s.catalog);
-            cache.builds.entry(key.clone()).or_default().state = LoadState::Loading;
-        });
-        let repo = self.config.repo();
-        match bundle::builds(&repo, path) {
-            Ok(items) => {
-                self.log(format!("{}: {} bundle(s)", path, items.len()));
-                self.update(|s| {
-                    let cache = Arc::make_mut(&mut s.catalog);
-                    cache.builds.insert(
-                        key.clone(),
-                        Listing {
-                            items,
-                            state: LoadState::Loaded,
-                        },
-                    );
-                });
+            cache.channels.state = LoadState::Loading;
+            for listing in cache.builds.values_mut() {
+                listing.state = LoadState::Loading;
             }
+        });
+        let index = match bundle::index(&self.config.bundle_index_url) {
+            Ok(index) => index,
             Err(e) => {
-                self.log(format!("listing {path}: {e}"));
+                self.log(format!("reading the bundle index: {e}"));
                 self.update(|s| {
                     let cache = Arc::make_mut(&mut s.catalog);
-                    cache.builds.entry(key.clone()).or_default().state = LoadState::Failed(e);
+                    cache.channels.state = LoadState::Failed(e.clone());
+                    for listing in cache.builds.values_mut() {
+                        listing.state = LoadState::Failed(e.clone());
+                    }
                 });
+                return;
+            }
+        };
+
+        let names = index.channels();
+        let builds: Vec<(String, Vec<BundleRef>)> = names
+            .iter()
+            .map(|name| (name.clone(), index.builds(name)))
+            .collect();
+        self.log(format!(
+            "update bundles: {}",
+            builds
+                .iter()
+                .map(|(name, items)| format!("{name} {}", items.len()))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+        for name in &names {
+            let unplaced = index.unplaced(name);
+            if unplaced > 0 {
+                self.log(format!(
+                    "{name}: left out {unplaced} version(s) listing neither a manifest nor an archive"
+                ));
             }
         }
-    }
-
-    /// List an intermediate level of the `dev/` tree.
-    fn load_dirs(&self, path: &str) {
-        let key = path.to_string();
         self.update(|s| {
             let cache = Arc::make_mut(&mut s.catalog);
-            cache.dirs.entry(key.clone()).or_default().state = LoadState::Loading;
-        });
-        let repo = self.config.repo();
-        match bundle::dirs(&repo, path) {
-            Ok(items) => self.update(|s| {
-                let cache = Arc::make_mut(&mut s.catalog);
-                cache.dirs.insert(
-                    key.clone(),
+            // A channel the index no longer has empties rather than vanishing, so
+            // a level open on it shows that instead of loading forever.
+            for listing in cache.builds.values_mut() {
+                *listing = Listing {
+                    items: Vec::new(),
+                    state: LoadState::Loaded,
+                };
+            }
+            for (name, items) in builds {
+                cache.builds.insert(
+                    name,
                     Listing {
                         items,
                         state: LoadState::Loaded,
                     },
                 );
-            }),
-            Err(e) => {
-                self.log(format!("listing {path}: {e}"));
-                self.update(|s| {
-                    let cache = Arc::make_mut(&mut s.catalog);
-                    cache.dirs.entry(key.clone()).or_default().state = LoadState::Failed(e);
-                });
             }
-        }
+            cache.channels = Listing {
+                items: names,
+                state: LoadState::Loaded,
+            };
+        });
     }
 
     /// Scan removable media and the `--bundle` paths for local bundles.

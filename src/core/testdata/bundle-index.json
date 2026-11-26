@@ -1,0 +1,311 @@
+{
+  "channels": [
+    {
+      "id": "release",
+      "title": "Stable Release Channel",
+      "description": "Tested by Flipper QA",
+      "versions": [
+        {
+          "version": "20261113-f35d2eb",
+          "changelog": "Flipper One update bundle (testing)",
+          "timestamp": 1794591530,
+          "files": [
+            {
+              "url": "https://update.invalid/bundles/release/20261113-f35d2eb-141/flipperone-update-20261113-f35d2eb-release-141.tar.zst",
+              "sha256": "ba19c8ea8623486fe5c10cfa43d3aa957b095b8bcc3c9e306aed62b34a2dc2b6",
+              "type": "bundle-archive",
+              "target": "any"
+            },
+            {
+              "url": "https://update.invalid/bundles/release/20261113-f35d2eb-141/profile-packs/Minimal_1371_stock_pack.zst",
+              "sha256": "f2ca884ad8e64e1c0517305b51f8519c20eac758cf99f2238b3c079585ca20b0",
+              "type": "profile-pack",
+              "target": "any",
+              "details": {
+                "profile": "Minimal",
+                "profile_build": "1371"
+              }
+            },
+            {
+              "url": "https://update.invalid/bundles/release/20261113-f35d2eb-141/u-boot/flipper-one/u-boot-rockchip.bin",
+              "sha256": "aeadbb59a223e76ccc4099301cefea92c3c0a1cd6503968c401d0cd3df288726",
+              "type": "u-boot",
+              "target": "flipper-one"
+            }
+          ]
+        },
+        {
+          "version": "0.1.0-3-gbc5aaa3",
+          "changelog": "Flipper One update bundle",
+          "timestamp": 1794592010,
+          "files": [
+            {
+              "url": "https://update.invalid/bundles/release/0.1.0-3-gbc5aaa3-144/flipperone-update-0.1.0-3-gbc5aaa3-release-144.tar.zst",
+              "sha256": "a3aa082dfe406fd862287047b3132ff8fd726e33500530e797c92ddb8118abc9",
+              "type": "bundle-archive",
+              "target": "any"
+            },
+            {
+              "url": "https://update.invalid/bundles/release/0.1.0-3-gbc5aaa3-144/profile-packs/Minimal_1371_stock_pack.zst",
+              "sha256": "f2ca884ad8e64e1c0517305b51f8519c20eac758cf99f2238b3c079585ca20b0",
+              "type": "profile-pack",
+              "target": "any",
+              "details": {
+                "profile": "Minimal",
+                "profile_build": "1371"
+              }
+            },
+            {
+              "url": "https://update.invalid/bundles/release/0.1.0-3-gbc5aaa3-144/u-boot/flipper-one/u-boot-rockchip.bin",
+              "sha256": "aeadbb59a223e76ccc4099301cefea92c3c0a1cd6503968c401d0cd3df288726",
+              "type": "u-boot",
+              "target": "flipper-one"
+            }
+          ]
+        },
+        {
+          "version": "0.1.1",
+          "changelog": "Flipper One update bundle (testing)",
+          "timestamp": 1794600000,
+          "files": [
+            {
+              "url": "https://update.invalid/bundles/release/0.1.1-160/u-boot/flipper-one/u-boot-rockchip.bin",
+              "sha256": "aeadbb59a223e76ccc4099301cefea92c3c0a1cd6503968c401d0cd3df288726",
+              "type": "u-boot",
+              "target": "flipper-one"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "release-candidate",
+      "title": "Release Candidate Channel",
+      "description": "Undergoing QA tests",
+      "versions": [
+        {
+          "version": "0.1.0-rc4",
+          "changelog": "Flipper One update bundle",
+          "timestamp": 1794552694,
+          "files": [
+            {
+              "url": "https://update.invalid/bundles/release-candidate/0.1.0-rc4-137/flipperone-update-0.1.0-rc4-release-candidate-137.tar.zst",
+              "sha256": "99ea29be739284b47274670cdb69519a7d2ebbac705b7d8e8e3d7de9d2d717be",
+              "type": "bundle-archive",
+              "target": "any"
+            },
+            {
+              "url": "https://update.invalid/bundles/release-candidate/0.1.0-rc4-137/profile-packs/Minimal_1371_stock_pack.zst",
+              "sha256": "f2ca884ad8e64e1c0517305b51f8519c20eac758cf99f2238b3c079585ca20b0",
+              "type": "profile-pack",
+              "target": "any",
+              "details": {
+                "profile": "Minimal",
+                "profile_build": "1371"
+              }
+            },
+            {
+              "url": "https://update.invalid/bundles/release-candidate/0.1.0-rc4-137/u-boot/flipper-one/u-boot-rockchip.bin",
+              "sha256": "aeadbb59a223e76ccc4099301cefea92c3c0a1cd6503968c401d0cd3df288726",
+              "type": "u-boot",
+              "target": "flipper-one"
+            }
+          ]
+        },
+        {
+          "version": "0.1.0-rc3-1-g1e29079",
+          "changelog": "Flipper One update bundle",
+          "timestamp": 1794552139,
+          "files": [
+            {
+              "url": "https://update.invalid/bundles/release-candidate/0.1.0-rc3-1-g1e29079-134/flipperone-update-0.1.0-rc3-1-g1e29079-release-candidate-134.tar.zst",
+              "sha256": "acdb35dc40f33b975f29c969bd92112bafb56003985b2167a191ea740b3bd37b",
+              "type": "bundle-archive",
+              "target": "any"
+            },
+            {
+              "url": "https://update.invalid/bundles/release-candidate/0.1.0-rc3-1-g1e29079-134/profile-packs/Minimal_1371_stock_pack.zst",
+              "sha256": "f2ca884ad8e64e1c0517305b51f8519c20eac758cf99f2238b3c079585ca20b0",
+              "type": "profile-pack",
+              "target": "any",
+              "details": {
+                "profile": "Minimal",
+                "profile_build": "1371"
+              }
+            },
+            {
+              "url": "https://update.invalid/bundles/release-candidate/0.1.0-rc3-1-g1e29079-134/u-boot/flipper-one/u-boot-rockchip.bin",
+              "sha256": "aeadbb59a223e76ccc4099301cefea92c3c0a1cd6503968c401d0cd3df288726",
+              "type": "u-boot",
+              "target": "flipper-one"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "nightly",
+      "title": "Nightly Channel",
+      "versions": [
+        {
+          "version": "20261126-71d7136",
+          "changelog": "Flipper One update bundle (nightly)",
+          "timestamp": 1795663284,
+          "files": [
+            {
+              "url": "https://r2.invalid/flipper-one/nightly/20261126-71d7136-158/manifest.json",
+              "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+              "type": "manifest",
+              "target": "any"
+            },
+            {
+              "url": "https://update.invalid/bundles/nightly/20261126-71d7136-158/flipperone-update-20261126-71d7136-nightly-158.tar.zst",
+              "sha256": "171f92c0161e136f3b15f4f38b78c2a58c89028aa29402af6c4d6353c015e1fa",
+              "type": "bundle-archive",
+              "target": "any"
+            },
+            {
+              "url": "https://update.invalid/bundles/nightly/20261126-71d7136-158/profile-packs/Minimal_1435_stock_pack.zst",
+              "sha256": "f14de248f58f68cfd24a91ba22213689d42bfe466978546f79c061109be4e5db",
+              "type": "profile-pack",
+              "target": "any",
+              "details": {
+                "profile": "Minimal",
+                "profile_build": "1435"
+              }
+            },
+            {
+              "url": "https://update.invalid/bundles/nightly/20261126-71d7136-158/u-boot/flipper-one/u-boot-rockchip.bin",
+              "sha256": "adf3223f12e34639aeedfaa5dbcfcb105a2fc7650bb8e151392536c83cb937fc",
+              "type": "u-boot",
+              "target": "flipper-one"
+            }
+          ]
+        },
+        {
+          "version": "20261125-71d7136",
+          "changelog": "Flipper One update bundle (nightly)",
+          "timestamp": 1795577029,
+          "files": [
+            {
+              "url": "https://update.invalid/bundles/nightly/20261125-71d7136-157/flipperone-update-20261125-71d7136-nightly-157.tar.zst",
+              "sha256": "57a03bef06b2087fdd77aabfbd246b6595d5014006ea31b0dae2e3e6aba07f51",
+              "type": "bundle-archive",
+              "target": "any"
+            },
+            {
+              "url": "https://update.invalid/bundles/nightly/20261125-71d7136-157/profile-packs/Minimal_1425_stock_pack.zst",
+              "sha256": "f178aa18f5b45110547fd7491a611edbd6d03d8e5a23bac39df2281cb65efcb3",
+              "type": "profile-pack",
+              "target": "any",
+              "details": {
+                "profile": "Minimal",
+                "profile_build": "1425"
+              }
+            },
+            {
+              "url": "https://update.invalid/bundles/nightly/20261125-71d7136-157/u-boot/flipper-one/u-boot-rockchip.bin",
+              "sha256": "168b3a5317ee3de71acbcda25ec70f385fa673ee951810bdfa4035036b217555",
+              "type": "u-boot",
+              "target": "flipper-one"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "dev",
+      "title": "Development Channel",
+      "description": "Builds from feature branches",
+      "versions": [
+        {
+          "version": "0.1.0",
+          "changelog": "Flipper One update bundle",
+          "timestamp": 1794591778,
+          "files": [
+            {
+              "url": "https://update.invalid/bundles/dev/alchark/for-release/0.1.0-143/flipperone-update-0.1.0-dev-alchark-for-release-143.tar.zst",
+              "sha256": "cdedc67b9a68a1b3aa03c1b4547e224ad913bb39fdd80d8685c5c4045312d460",
+              "type": "bundle-archive",
+              "target": "any"
+            },
+            {
+              "url": "https://update.invalid/bundles/dev/alchark/for-release/0.1.0-143/profile-packs/Minimal_1371_stock_pack.zst",
+              "sha256": "f2ca884ad8e64e1c0517305b51f8519c20eac758cf99f2238b3c079585ca20b0",
+              "type": "profile-pack",
+              "target": "any",
+              "details": {
+                "profile": "Minimal",
+                "profile_build": "1371"
+              }
+            },
+            {
+              "url": "https://update.invalid/bundles/dev/alchark/for-release/0.1.0-143/u-boot/flipper-one/u-boot-rockchip.bin",
+              "sha256": "aeadbb59a223e76ccc4099301cefea92c3c0a1cd6503968c401d0cd3df288726",
+              "type": "u-boot",
+              "target": "flipper-one"
+            }
+          ]
+        },
+        {
+          "version": "0.1.0",
+          "changelog": "Flipper One update bundle",
+          "timestamp": 1794591656,
+          "files": [
+            {
+              "url": "https://update.invalid/bundles/dev/alchark/v0-1-0/0.1.0-142/flipperone-update-0.1.0-dev-alchark-v0-1-0-142.tar.zst",
+              "sha256": "3066fe3fe6c3c64c5ff826a41145533155abd7358e45e8d8ef6a633c58370dde",
+              "type": "bundle-archive",
+              "target": "any"
+            },
+            {
+              "url": "https://update.invalid/bundles/dev/alchark/v0-1-0/0.1.0-142/profile-packs/Minimal_1371_stock_pack.zst",
+              "sha256": "f2ca884ad8e64e1c0517305b51f8519c20eac758cf99f2238b3c079585ca20b0",
+              "type": "profile-pack",
+              "target": "any",
+              "details": {
+                "profile": "Minimal",
+                "profile_build": "1371"
+              }
+            },
+            {
+              "url": "https://update.invalid/bundles/dev/alchark/v0-1-0/0.1.0-142/u-boot/flipper-one/u-boot-rockchip.bin",
+              "sha256": "aeadbb59a223e76ccc4099301cefea92c3c0a1cd6503968c401d0cd3df288726",
+              "type": "u-boot",
+              "target": "flipper-one"
+            }
+          ]
+        },
+        {
+          "version": "0.1.0",
+          "changelog": "Flipper One update bundle (testing)",
+          "timestamp": 1794591443,
+          "files": [
+            {
+              "url": "https://update.invalid/bundles/dev/unknown/refs-pull-3-head/0.1.0-140/flipperone-update-0.1.0-dev-unknown-refs-pull-3-head-140.tar.zst",
+              "sha256": "5adbf08e76da1a5dc3ee4de0a70f3d6f564c7b706896cb750c41f68b7c18de66",
+              "type": "bundle-archive",
+              "target": "any"
+            },
+            {
+              "url": "https://update.invalid/bundles/dev/unknown/refs-pull-3-head/0.1.0-140/profile-packs/Minimal_1371_stock_pack.zst",
+              "sha256": "f2ca884ad8e64e1c0517305b51f8519c20eac758cf99f2238b3c079585ca20b0",
+              "type": "profile-pack",
+              "target": "any",
+              "details": {
+                "profile": "Minimal",
+                "profile_build": "1371"
+              }
+            },
+            {
+              "url": "https://update.invalid/bundles/dev/unknown/refs-pull-3-head/0.1.0-140/u-boot/flipper-one/u-boot-rockchip.bin",
+              "sha256": "aeadbb59a223e76ccc4099301cefea92c3c0a1cd6503968c401d0cd3df288726",
+              "type": "u-boot",
+              "target": "flipper-one"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

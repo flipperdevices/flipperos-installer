@@ -13,8 +13,8 @@ It can:
   and offer to **reprovision** it — writing the Configuration Descriptor over the
   kernel's UFS BSG endpoint.
 - **Browse update bundles** published per channel (`release`,
-  `release-candidate`, `nightly`, and per-developer `dev/<user>/<branch>`
-  builds), and verify each artifact against the SHA-256 digests in the bundle's
+  `release-candidate`, `nightly`, and `dev` builds of per-developer topic
+  branches), and verify each artifact against the SHA-256 digests in the bundle's
   manifest.
 - **Query the image server** for available U-Boot images and exported profile
   snapshots for the board (the *custom development build* flow).
@@ -205,7 +205,7 @@ Two examples double as development probes, and both run without a screen or a
 serial console:
 
 ```sh
-# Browse the real bucket and resolve the newest bundle.
+# Browse the real bundle index and resolve the newest bundle.
 cargo run --example bundle_probe --no-default-features
 
 # Drive a whole installation headlessly, in dry-run mode.
@@ -281,11 +281,12 @@ USB at all.
 
 An **update bundle** is one artifact set that pins a U-Boot build and a rootfs
 build together, with a SHA-256 digest for every file. Installing from a bundle is
-the default. Bundles are published per channel:
+the default. Bundles are published per channel (`release`, `release-candidate`,
+`nightly`, and `dev` for per-developer topic branches) into an R2 bucket:
 
 ```
-bundles/<channel>/<build>/               channel = release | release-candidate | nightly
-bundles/dev/<user>/<branch>/<build>/     per-developer topic branches
+flipper-one/<channel>/<release>-<build>/
+flipper-one/dev/<user>/<branch>/<release>-<build>/
 ```
 
 and each build directory holds a `manifest.json`, the flashable
@@ -297,12 +298,15 @@ the `profile-packs/` (the same `<Profile>_<build>_stock[_inc]_pack.zst` and
 `mcu/<target>/flipperone-mcu-firmware.uf2` for every MCU build target (see
 [The MCU firmware](#the-mcu-firmware)), and a `*.tar.zst` of the whole tree.
 
-Directory listing is not available on the public object host, so the installer
-**lists** through the bucket's object API (`--bundle-bucket`, or
-`--bundle-list-url` to override the endpoint outright) and **downloads** from the
-public base URL (`--bundle-url`). Builds are ordered by directory name,
-descending; the build number shown in the UI comes from the manifest once a
-bundle is selected, so nothing depends on the shape of the directory name.
+The bucket cannot be listed anonymously, so the installer reads what is
+published from the update indexer's `directory.json` (`--bundle-index` to point
+it elsewhere), fetched once per Refresh with gzip. It relies on the index alone,
+not on the layout above: each version's build directory is wherever the index
+says its manifest is, or, while the index does not list manifests, wherever its
+`*.tar.zst` is, and every file is downloaded from there. The `dev` channel is
+one flat list like the others. Builds are ordered by publish time, newest
+first; the build number shown in the UI comes from the manifest once a bundle is
+selected, so nothing depends on the shape of the directory name.
 
 A bundle can equally come from a local directory holding a `manifest.json`, or
 from a `*.tar.zst` — passed with `--bundle` or found on removable media, which

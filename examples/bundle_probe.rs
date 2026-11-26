@@ -1,18 +1,21 @@
-//! Ad-hoc probe: browse the real update-bundle bucket and resolve a bundle,
+//! Ad-hoc probe: browse the real update-bundle index and resolve a bundle,
 //! printing everything the installer would use.
 //!
 //! Run with: `cargo run --example bundle_probe --no-default-features`
 //!
 //! Optional arguments:
-//!   `--channel <path>`   list a channel other than the first non-dev one
-//!   `--archive <path>`   read a local `*.tar.zst` bundle instead of the bucket
+//!   `--index <url>`      read a bundle index other than the installer's default
+//!   `--channel <name>`   resolve from a channel other than the first non-dev one
+//!   `--archive <path>`   read a local `*.tar.zst` bundle instead of the index
 //!   `--board <id>`       resolve for a board other than `flipper-one`
 //!   `--mcu-target <t>`   pick the MCU firmware for a target other than `f1`
 
-use flipperos_installer::core::bundle::{self, Repo};
+use flipperos_installer::core::bundle;
 use flipperos_installer::core::model::{human_bytes, BundleLocation, BundleRef, Source};
+use flipperos_installer::core::Config;
 
 fn main() {
+    let mut index_url = Config::default().bundle_index_url;
     let mut channel: Option<String> = None;
     let mut archive: Option<String> = None;
     let mut board = "flipper-one".to_string();
@@ -20,6 +23,7 @@ fn main() {
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--index" => index_url = args.next().unwrap_or(index_url),
             "--channel" => channel = args.next(),
             "--archive" => archive = args.next(),
             "--board" => board = args.next().unwrap_or(board),
@@ -30,14 +34,6 @@ fn main() {
             }
         }
     }
-
-    let repo = Repo {
-        list_url: "https://storage.googleapis.com/storage/v1/b/\
-                   flipper-dev-update-server-euw1-dev/o"
-            .to_string(),
-        base_url: "https://update.flipper.net.flipp.dev".to_string(),
-        prefix: "bundles".to_string(),
-    };
 
     if let Some(path) = archive {
         let reference = BundleRef {
@@ -60,34 +56,25 @@ fn main() {
         return;
     }
 
-    let channels = match bundle::channels(&repo) {
-        Ok(c) => c,
+    let index = match bundle::index(&index_url) {
+        Ok(i) => i,
         Err(e) => {
-            println!("listing channels failed: {e}");
+            println!("reading the bundle index failed: {e}");
             return;
         }
     };
+    let channels = index.channels();
     println!("== Channels: {} ==", channels.join(", "));
 
-    // The dev channel holds another level of directories, so show how deep it is
-    // rather than trying to list builds in it.
     for name in &channels {
-        if name == bundle::DEV_CHANNEL {
-            match bundle::dirs(&repo, name) {
-                Ok(users) if users.is_empty() => println!("  {name}/ — empty"),
-                Ok(users) => println!("  {name}/ — {} user(s): {}", users.len(), users.join(", ")),
-                Err(e) => println!("  {name}/ — error: {e}"),
-            }
-            continue;
+        let builds = index.builds(name);
+        println!("  {name} — {} build(s), newest first:", builds.len());
+        for b in builds.iter().take(5) {
+            println!("      {:<28} {}", b.dir, b.location.manifest());
         }
-        match bundle::builds(&repo, name) {
-            Ok(builds) => {
-                println!("  {name}/ — {} build(s), newest first:", builds.len());
-                for b in builds.iter().take(5) {
-                    println!("      {}", b.dir);
-                }
-            }
-            Err(e) => println!("  {name}/ — error: {e}"),
+        let unplaced = index.unplaced(name);
+        if unplaced > 0 {
+            println!("      ({unplaced} version(s) with no manifest or archive left out)");
         }
     }
 
@@ -101,10 +88,7 @@ fn main() {
         println!("no channel to resolve");
         return;
     };
-    let Some(newest) = bundle::builds(&repo, &target)
-        .ok()
-        .and_then(|b| b.into_iter().next())
-    else {
+    let Some(newest) = index.builds(&target).into_iter().next() else {
         println!("no builds in {target}");
         return;
     };
