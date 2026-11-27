@@ -62,7 +62,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             server_url: "https://dl-linux-images.flipp.dev".to_string(),
-            bundle_index_url: "https://indexer.flipper.net.flipp.dev/flipper-one/directory.json"
+            bundle_index_url: "https://cdn-update.flipper.net.flipp.dev/flipper-one/directory.json"
                 .to_string(),
             bundle_paths: Vec::new(),
             cache_dir: "/run/flipperos-cache".to_string(),
