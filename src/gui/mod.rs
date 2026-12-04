@@ -570,16 +570,25 @@ fn apply(win: &MainWindow, state: &AppState) {
     win.set_busy(state.phase.is_busy());
     win.set_status_text(state.log.last().cloned().unwrap_or_default().into());
     if installing {
-        // The run's newest lines only: the panel wraps and lays out all of
-        // what it is given on every change, in software.
-        let lines = state.run_log();
-        let log = lines[lines.len().saturating_sub(LOG_VIEW_LINES)..].join("\n");
-        // A progress update repeats the same text; leave it be, or the panel
-        // would lay it out again for nothing.
-        if win.get_log_text() != log.as_str() {
-            win.set_log_text(log.into());
+        let run = state.run_log_start as i32;
+        let new_run = win.get_log_run() != run;
+        // Scrolled back during a run, the operator is reading: hold the text
+        // still until they scroll to its end again. Only the newest lines are
+        // kept, so new ones would push the old off the top and slide the text
+        // under them. Once the run is over nothing slides, and its last lines
+        // must not be held back.
+        if new_run || win.get_log_follow() || !state.phase.is_busy() {
+            // The run's newest lines only: the panel wraps and lays out all of
+            // what it is given on every change, in software.
+            let lines = state.run_log();
+            let log = lines[lines.len().saturating_sub(LOG_VIEW_LINES)..].join("\n");
+            // A progress update repeats the same text; leave it be, or the
+            // panel would lay it out again for nothing.
+            if win.get_log_text() != log.as_str() {
+                win.set_log_text(log.into());
+            }
         }
-        win.set_log_run(state.run_log_start as i32);
+        win.set_log_run(run);
     }
     // What the current flow has to choose from: bundles for a bundle install,
     // the image server's builds for a custom one.
