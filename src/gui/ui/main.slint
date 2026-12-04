@@ -501,6 +501,7 @@ export component MainWindow inherits Window {
                 vertical-stretch: 1;
                 text: root.log-text;
                 scroll: root.log-scroll;
+                scrollbar: true;
                 init => {
                     root.log-max-scroll = self.max-scroll;
                     root.log-scroll = self.max-scroll;

@@ -140,18 +140,23 @@ export component TextPanel inherits OutlineFrame {
     // at the bottom of the viewport.
     out property <int> max-scroll:
         max(0, ceil((body.preferred-height - viewport.height) / root.line-h));
+    // Show where the view is in the text, in a scrollbar on the right. Its room
+    // is kept whether or not the text overflows: making room only then would
+    // re-wrap the text, which changes whether it overflows.
+    in property <bool> scrollbar: false;
     // HaxrCorp 4090's natural line height at the pinned 16px size (hhea ascent
     // + descent = 704 of 1024 units). Slint 1.17 cannot space lines any other
     // way, so this has to change with `default-font-size`.
     property <length> line-h: 11px;
+    property <int> visible-lines: floor((root.height - 6px) / root.line-h);
 
     // Clip to whole lines inside the 3px padding, so a line scrolled half out of
     // view never leaves a sliver at either edge.
     viewport := Rectangle {
         x: 3px;
         y: 3px;
-        width: parent.width - 6px;
-        height: floor((parent.height - 6px) / root.line-h) * root.line-h;
+        width: parent.width - 6px - (root.scrollbar ? 4px : 0px);
+        height: root.visible-lines * root.line-h;
         clip: true;
         body := Text {
             y: -root.scroll * root.line-h;
@@ -162,6 +167,15 @@ export component TextPanel inherits OutlineFrame {
             font-family: "HaxrCorp 4090";
             color: #000000;
         }
+    }
+
+    if root.scrollbar : ScrollBar {
+        x: parent.width - 6px;
+        y: 3px;
+        height: viewport.height;
+        total: root.max-scroll + root.visible-lines;
+        visible-count: root.visible-lines;
+        offset: root.scroll;
     }
 }
 
