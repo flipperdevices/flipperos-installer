@@ -4,6 +4,7 @@ pub mod archive;
 pub mod board;
 pub mod bundle;
 pub mod catalog;
+pub mod connectivity;
 pub mod controller;
 pub mod fetch;
 pub mod install;

@@ -11,11 +11,11 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::core::menu::LoadRequest;
 use crate::core::model::*;
-use crate::core::{board, bundle, catalog, install, mcu, provision, removable, ufs};
+use crate::core::{board, bundle, catalog, connectivity, install, mcu, provision, removable, ufs};
 
 /// Runtime configuration for the installer.
 #[derive(Clone, Debug)]
@@ -147,6 +147,12 @@ pub struct Controller {
     /// [`probe_disk`] outside tests, which have no device to read and drive the
     /// install's UFS gate through a stand-in instead.
     ufs_probe: UfsProbe,
+    /// Whether [`Self::refresh_sources`] is running, so the watcher retrying
+    /// the update index and an operator's Refresh never run it twice at once.
+    refreshing: AtomicBool,
+    /// Network interfaces that are no way to an update source: the USB link
+    /// to a host, which has an address but no route anywhere.
+    excluded_links: Mutex<Vec<String>>,
 }
 
 /// A file's digest as it was written, and how the file looked then.
@@ -229,7 +235,17 @@ impl Controller {
             searching: AtomicBool::new(false),
             unpacked: Mutex::new(HashMap::new()),
             ufs_probe: Box::new(probe_disk),
+            refreshing: AtomicBool::new(false),
+            excluded_links: Mutex::new(Vec::new()),
         })
+    }
+
+    /// Record that the USB link to a host is up on `ifname`, with the install
+    /// page served at `url`. The link is left out of the network status: it
+    /// reaches the host and nothing beyond.
+    pub fn note_usb_link(&self, ifname: &str, url: String) {
+        self.excluded_links.lock().unwrap().push(ifname.to_string());
+        self.update(|s| s.connectivity.usb_url = Some(url));
     }
 
     /// A controller whose UFS provisioning reads come from `probe` instead of a
@@ -518,9 +534,20 @@ impl Controller {
     /// channels and any local bundles, and (for the custom flow) query the image
     /// server's two-level catalog.
     ///
-    /// Called once at startup and by the Refresh action, which also drops the
-    /// dedupe set so a level that failed can be retried.
-    pub fn refresh_sources(self: &Arc<Self>) {
+    /// Called once at startup, by the Refresh action, which also drops the
+    /// dedupe set so a level that failed can be retried, and by [`Self::watch`]
+    /// when the network comes up. Returns whether it ran: one already running
+    /// makes another pointless, so it is skipped.
+    pub fn refresh_sources(self: &Arc<Self>) -> bool {
+        if self.refreshing.swap(true, Ordering::SeqCst) {
+            return false;
+        }
+        self.rescan_sources();
+        self.refreshing.store(false, Ordering::SeqCst);
+        true
+    }
+
+    fn rescan_sources(self: &Arc<Self>) {
         self.clear_inflight();
 
         if self.config.automount {
@@ -543,37 +570,123 @@ impl Controller {
             self.refresh_catalog();
         }
 
-        // Auto-select the newest build of the first channel so a plain run has a
-        // complete selection without any drilling.
-        let needs_bundle = {
-            let s = self.state.lock().unwrap();
-            s.selection.mode == InstallMode::Bundle && s.selection.bundle.is_none()
-        };
-        if needs_bundle {
-            if let Some(channel) = self
-                .snapshot()
-                .catalog
-                .channels
-                .items
-                .iter()
-                .find(|c| c.as_str() != bundle::DEV_CHANNEL)
-                .cloned()
-            {
-                // The index has already filled every channel's builds.
-                let newest = self
-                    .snapshot()
-                    .catalog
-                    .builds
-                    .get(&channel)
-                    .and_then(|l| l.items.first())
-                    .map(|r| r.id.clone());
-                if let Some(id) = newest {
-                    self.load_bundle(&id);
+        self.auto_select_bundle();
+        self.end_search();
+    }
+
+    /// Resolve a bundle while the operator has picked none, so a plain run has
+    /// a complete selection without any drilling: the newest build of the first
+    /// channel, or failing that — no network — the first bundle found on
+    /// removable media. Nothing is marked as picked, so the next refresh moves
+    /// on to whatever is newest then.
+    fn auto_select_bundle(&self) {
+        let s = self.snapshot();
+        if s.selection.mode != InstallMode::Bundle || s.selection.bundle.is_some() {
+            return;
+        }
+        // The index has already filled every channel's builds.
+        let newest = s
+            .catalog
+            .channels
+            .items
+            .iter()
+            .find(|c| c.as_str() != bundle::DEV_CHANNEL)
+            .and_then(|channel| s.catalog.builds.get(channel))
+            .and_then(|l| l.items.first());
+        // A drive is only a fallback: it does not displace a published build.
+        let local = || s.catalog.local.items.first().filter(|_| s.bundle.is_none());
+        if let Some(r) = newest.or_else(local) {
+            self.load_bundle(&r.id.clone());
+        }
+    }
+
+    // --- Watching for a way to an update source ---------------------------
+
+    /// Follow the network and the removable media for as long as the
+    /// installer runs, on the calling thread, and fetch what they make
+    /// available as soon as they do.
+    ///
+    /// The network comes up in the background, a while after boot or whenever
+    /// a cable is plugged in, and the clock is set from NTP only once it has.
+    /// So while the update index has not been read, every time the network
+    /// looks usable it is tried again: at once, then after 5 s, doubling up to
+    /// a minute. A drive plugged in or pulled out is rescanned for bundles.
+    pub fn watch(self: &Arc<Self>) {
+        const TICK: Duration = Duration::from_secs(1);
+        const FIRST_RETRY: Duration = Duration::from_secs(5);
+        const MAX_RETRY: Duration = Duration::from_secs(60);
+
+        let mut media = removable::present();
+        let mut backoff = FIRST_RETRY;
+        let mut next_try: Option<Instant> = None;
+        while !self.reboot_requested() {
+            let excluded = self.excluded_links.lock().unwrap().clone();
+            let mut now = connectivity::poll(&excluded);
+            // Nothing that reads from a source may run under an install, which
+            // has unmounted the media and fixed its selection.
+            let quiet = !matches!(
+                self.snapshot().phase,
+                Phase::Installing | Phase::Provisioning | Phase::Receiving
+            );
+
+            if now.media != media && quiet {
+                self.media_changed(&media, &now.media);
+                media = now.media.clone();
+            }
+
+            let index_read = self.snapshot().catalog.channels.state == LoadState::Loaded;
+            if index_read || !now.online() {
+                backoff = FIRST_RETRY;
+                next_try = None;
+            } else if quiet && next_try.is_none_or(|t| Instant::now() >= t) {
+                if next_try.is_none() {
+                    self.log("network is up; reading the update index");
+                }
+                if self.refresh_sources()
+                    && self.snapshot().catalog.channels.state != LoadState::Loaded
+                {
+                    next_try = Some(Instant::now() + backoff);
+                    backoff = (backoff * 2).min(MAX_RETRY);
                 }
             }
-        }
 
-        self.end_search();
+            now.retry_in = next_try.map(|t| t.saturating_duration_since(Instant::now()).as_secs());
+            self.update_connectivity(now);
+            std::thread::sleep(TICK);
+        }
+    }
+
+    /// Publish a fresh look at the connectivity, if anything in it changed.
+    fn update_connectivity(&self, mut now: connectivity::Connectivity) {
+        let changed = {
+            let mut s = self.state.lock().unwrap();
+            now.usb_url = s.connectivity.usb_url.clone();
+            let changed = s.connectivity != now;
+            s.connectivity = now;
+            changed
+        };
+        if changed {
+            self.notify();
+        }
+    }
+
+    /// React to removable disks coming and going: drop our mounts of the ones
+    /// gone, mount the new ones, and list the bundles there are now.
+    fn media_changed(&self, before: &[String], after: &[String]) {
+        for gone in before.iter().filter(|d| !after.contains(d)) {
+            self.log(format!("removable media: {gone} removed"));
+            removable::unmount_ours(Some(gone));
+        }
+        for new in after.iter().filter(|d| !before.contains(d)) {
+            self.log(format!("removable media: {new} inserted"));
+        }
+        if self.config.automount {
+            for (device, mountpoint) in removable::automount_ro() {
+                self.log(format!("mounted {device} read-only at {mountpoint}"));
+            }
+        }
+        self.load_local();
+        self.auto_select_bundle();
     }
 
     /// Query the image server and any removable-media mirror for U-Boot and
@@ -810,9 +923,26 @@ impl Controller {
                     this.load_snapshot_details(id);
                 }
             }
-            // A completed fetch stays deduped only until the next Refresh: it has
-            // either produced data or recorded why it could not.
+            // A fetch that produced data stays deduped until the next Refresh.
+            // One of the listings that failed does not: it is usually the
+            // network not being up yet, and opening the level again is the
+            // obvious thing to try once it is.
+            if this.listing_failed(&req) {
+                this.inflight.lock().unwrap().remove(&req);
+            }
         });
+    }
+
+    /// Whether `req` is a listing whose last fetch failed.
+    fn listing_failed(&self, req: &LoadRequest) -> bool {
+        let s = self.state.lock().unwrap();
+        let state = match req {
+            LoadRequest::Index => &s.catalog.channels.state,
+            LoadRequest::Local => &s.catalog.local.state,
+            LoadRequest::Catalog => &s.custom_catalog,
+            _ => return false,
+        };
+        matches!(state, LoadState::Failed(_))
     }
 
     /// Forget which fetches have been dispatched, so Refresh really re-fetches
@@ -1976,6 +2106,37 @@ mod tests {
             root: root.to_string_lossy().into_owned(),
         };
         catalog::mcu_builds(&origin, "f1", 100)
+    }
+
+    #[test]
+    fn a_listing_that_failed_is_fetched_again_when_asked_again() {
+        // Opening a level before the network is up must not leave it failed
+        // until somebody thinks of Refresh.
+        let ctrl = Controller::new(Config {
+            bundle_index_url: std::env::temp_dir()
+                .join("flipperos-controller-no-index.json")
+                .to_string_lossy()
+                .into_owned(),
+            ..fixture_config("flipperos-controller-retry", false)
+        });
+        ctrl.ensure_loaded(LoadRequest::Index);
+        for _ in 0..200 {
+            if matches!(ctrl.snapshot().catalog.channels.state, LoadState::Failed(_))
+                && ctrl.inflight.lock().unwrap().is_empty()
+            {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("the failed index fetch is still deduped");
+    }
+
+    #[test]
+    fn a_refresh_already_running_is_not_started_twice() {
+        let ctrl = Controller::new(fixture_config("flipperos-controller-refreshing", false));
+        ctrl.refreshing.store(true, Ordering::SeqCst);
+        assert!(!ctrl.refresh_sources(), "skipped while another runs");
+        ctrl.refreshing.store(false, Ordering::SeqCst);
     }
 
     #[test]

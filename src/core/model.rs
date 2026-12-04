@@ -840,6 +840,9 @@ pub struct AppState {
     pub ufs: Option<crate::core::provision::Status>,
     /// The modal question waiting for an answer, if any.
     pub prompt: Option<Prompt>,
+    /// The ways to an update source the installer can see: network links,
+    /// the clock, removable media.
+    pub connectivity: crate::core::connectivity::Connectivity,
 }
 
 impl AppState {

@@ -17,6 +17,17 @@ use crate::core::storage;
 /// Where we mount media ourselves. One subdirectory per device node.
 pub const MEDIA_MNT_BASE: &str = "/run/flipperos-media";
 
+/// The SD and USB disks present now, by whole-disk device node, sorted.
+pub fn present() -> Vec<String> {
+    let mut out: Vec<String> = removable_devices()
+        .into_iter()
+        .filter(|(_, kind)| matches!(kind, StorageKind::SdCard | StorageKind::Usb))
+        .map(|(disk, _)| disk)
+        .collect();
+    out.sort();
+    out
+}
+
 /// `(device, mountpoint)` for every mounted SD/USB filesystem.
 pub fn media_roots() -> Vec<(String, String)> {
     let removable = removable_devices();

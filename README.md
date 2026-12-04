@@ -300,7 +300,13 @@ the `profile-packs/` (the same `<Profile>_<build>_stock[_inc]_pack.zst` and
 
 The bucket cannot be listed anonymously, so the installer reads what is
 published from the update indexer's `directory.json` (`--bundle-index` to point
-it elsewhere), fetched once per Refresh with gzip. It relies on the index alone,
+it elsewhere), fetched with gzip at startup and on every Refresh. The installer
+does not bring the network up itself — the initramfs runs DHCP on every
+Ethernet interface in the background and sets the clock from NTP once a lease
+arrives — so it watches for that: whenever an Ethernet link has an address and a
+default route while the index has not been read, it tries again, at once and
+then backing off from 5 s to a minute. A USB drive or SD card plugged in or
+pulled out is rescanned for bundles the same way, without a Refresh. It relies on the index alone,
 not on the layout above: each version's build directory is wherever the index
 says its manifest is, or, while the index does not list manifests, wherever its
 `*.tar.zst` is, and every file is downloaded from there. The `dev` channel is

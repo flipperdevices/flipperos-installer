@@ -122,6 +122,7 @@ pub fn start(ctrl: &Arc<Controller>, settings: Settings) -> Result<Running, Stri
                 settings.subnet,
                 settings.subnet.host()
             ));
+            ctrl.note_usb_link(&ifname, format!("http://{}/", settings.subnet.addr));
             SocketAddr::from((settings.subnet.addr, 80))
         }
     };
