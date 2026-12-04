@@ -803,6 +803,10 @@ pub struct AppState {
     pub mcu_builds: Vec<ImageBuild>,
     /// Available snapshot builds, newest first.
     pub snapshot_builds: Vec<SnapshotBuild>,
+    /// Whether the custom flow's build lists above have been read. Only read
+    /// once that flow is opened (or started on), since a bundle install needs
+    /// none of them.
+    pub custom_catalog: LoadState,
     pub selection: Selection,
     pub phase: Phase,
     /// Installation progress in the range `0.0..=1.0`.

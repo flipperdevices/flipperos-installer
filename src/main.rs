@@ -300,6 +300,13 @@ fn parse_args() -> Result<Option<Args>, String> {
                     .push(iter.next().ok_or("--bundle requires a path argument")?);
             }
             "--custom" => config.mode = InstallMode::Custom,
+            "--custom-builds" => {
+                let value = iter.next().ok_or("--custom-builds requires a count")?;
+                config.custom_builds =
+                    value.parse().ok().filter(|n| *n > 0).ok_or_else(|| {
+                        format!("--custom-builds: '{value}' is not a positive count")
+                    })?;
+            }
             "--fetch" => {
                 let value = iter
                     .next()
@@ -387,6 +394,9 @@ UPDATE BUNDLES (the default source):\n\
     --keep-cache          Keep the scratch files after the run\n\
     --no-automount        Do not mount removable media read-only during discovery\n\
     --custom              Start on the custom development build flow instead\n\
+    --custom-builds <N>   List the N newest builds of each custom-flow component\n\
+                          (default 8); the catalog is only read once the\n\
+                          custom flow is opened, or with --custom\n\
 \n\
 UFS PROVISIONING (only for UFS targets):\n\
     --no-ufs-check        Do not check the target's logical units against the\n\

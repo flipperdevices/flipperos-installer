@@ -81,6 +81,9 @@ pub enum LoadRequest {
     /// The bundle index, which lists every channel and its builds at once.
     Index,
     Local,
+    /// The custom flow's build listings, from the image server and any media
+    /// mirror of it.
+    Catalog,
     /// Resolve the selected bundle's manifest.
     Bundle(String),
     /// A legacy U-Boot build's manifest (size, digest, details).
@@ -626,7 +629,23 @@ fn custom(state: &AppState) -> Level {
         items,
     );
     level.crumb = "Source \u{203a} Custom development build".to_string();
+    // Its build lists are only read once the flow is opened.
+    level.load = Some(LoadRequest::Catalog);
+    level.can_refresh = true;
     level
+}
+
+/// What every level listing one custom-flow component's builds shares: the
+/// catalog it needs read, Refresh, and a placeholder while the list is empty.
+fn catalog_level(level: &mut Level, state: &AppState) {
+    level.load = Some(LoadRequest::Catalog);
+    level.can_refresh = true;
+    if level.items.is_empty() {
+        level.items = match &state.custom_catalog {
+            LoadState::Loaded => vec![MenuItem::inert("(none found)")],
+            other => placeholder(other, "builds").unwrap_or_default(),
+        };
+    }
 }
 
 fn uboot(state: &AppState) -> Level {
@@ -645,10 +664,7 @@ fn uboot(state: &AppState) -> Level {
         .collect();
     let mut level = level_of(MenuKey::Uboot, "U-Boot build", LevelKind::SinglePick, items);
     level.crumb = "Source \u{203a} Custom \u{203a} U-Boot build".to_string();
-    level.can_refresh = true;
-    if level.items.is_empty() {
-        level.items = vec![MenuItem::inert("(none found)")];
-    }
+    catalog_level(&mut level, state);
     level
 }
 
@@ -673,10 +689,7 @@ fn boot_menu(state: &AppState) -> Level {
         items,
     );
     level.crumb = "Source \u{203a} Custom \u{203a} Boot menu build".to_string();
-    level.can_refresh = true;
-    if level.items.is_empty() {
-        level.items = vec![MenuItem::inert("(none found)")];
-    }
+    catalog_level(&mut level, state);
     level
 }
 
@@ -701,10 +714,7 @@ fn recovery(state: &AppState) -> Level {
         items,
     );
     level.crumb = "Source \u{203a} Custom \u{203a} Recovery build".to_string();
-    level.can_refresh = true;
-    if level.items.is_empty() {
-        level.items = vec![MenuItem::inert("(none found)")];
-    }
+    catalog_level(&mut level, state);
     level
 }
 
@@ -729,10 +739,7 @@ fn mcu(state: &AppState) -> Level {
         items,
     );
     level.crumb = "Source \u{203a} Custom \u{203a} MCU firmware build".to_string();
-    level.can_refresh = true;
-    if level.items.is_empty() {
-        level.items = vec![MenuItem::inert("(none found)")];
-    }
+    catalog_level(&mut level, state);
     level
 }
 
@@ -757,10 +764,7 @@ fn snapshot(state: &AppState) -> Level {
         items,
     );
     level.crumb = "Source \u{203a} Custom \u{203a} Snapshot build".to_string();
-    level.can_refresh = true;
-    if level.items.is_empty() {
-        level.items = vec![MenuItem::inert("(none found)")];
-    }
+    catalog_level(&mut level, state);
     level
 }
 
@@ -1183,6 +1187,38 @@ mod tests {
             details: None,
             loaded: true,
         }
+    }
+
+    #[test]
+    fn the_custom_catalog_is_read_only_once_its_flow_is_opened() {
+        // A bundle install needs none of it, so nothing reads it up front:
+        // opening the flow, or any of its lists, is what asks for it.
+        let mut s = state();
+        for key in [
+            MenuKey::Custom,
+            MenuKey::Uboot,
+            MenuKey::BootMenu,
+            MenuKey::Recovery,
+            MenuKey::Mcu,
+            MenuKey::Snapshot,
+        ] {
+            let level = build(&key, &s);
+            assert_eq!(level.load, Some(LoadRequest::Catalog), "{key:?}");
+            assert!(level.can_refresh, "{key:?}");
+        }
+        // Until it has been read, an empty list is not "none found".
+        let rows = |s: &AppState| {
+            build(&MenuKey::Uboot, s)
+                .items
+                .iter()
+                .map(|i| i.text.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(rows(&s), ["(loading\u{2026})"]);
+        s.custom_catalog = LoadState::Failed("unreachable".into());
+        assert_eq!(rows(&s), ["(failed: unreachable)"]);
+        s.custom_catalog = LoadState::Loaded;
+        assert_eq!(rows(&s), ["(none found)"]);
     }
 
     #[test]

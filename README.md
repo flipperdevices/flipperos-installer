@@ -363,7 +363,10 @@ The *custom development build* flow reads the image server's two-level catalog
 
 Every list is presented **newest first**, and the operator picks one build from
 each — any combination, which is what makes this the *custom* flow rather than the
-default one.
+default one. Only the newest 8 builds of each are listed (`--custom-builds N` for
+more): each one on screen costs a manifest fetch, which adds up on a slow uplink.
+A bundle install needs none of this, so the catalog is not read at all until the
+custom flow is opened (or the installer is started on it with `--custom`).
 
 Either way — bundle or custom pair — **Minimal is always deployed** (from its full
 pack); any extra profiles the operator selects are received from their

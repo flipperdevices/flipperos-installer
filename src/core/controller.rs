@@ -36,6 +36,9 @@ pub struct Config {
     pub automount: bool,
     /// Which kind of source the installer starts on.
     pub mode: InstallMode,
+    /// How many of the newest builds of each component the custom flow lists.
+    /// Each one listed may cost a manifest fetch, which adds up on a slow link.
+    pub custom_builds: usize,
     /// Whether artifacts are verified before the target is touched.
     pub fetch: FetchMode,
     /// When true, destructive operations are logged but not executed.
@@ -69,6 +72,8 @@ impl Default for Config {
             keep_cache: false,
             automount: true,
             mode: InstallMode::default(),
+            // One screenful of the device's list popup.
+            custom_builds: 8,
             fetch: FetchMode::default(),
             dry_run: true,
             ufs_check: true,
@@ -525,11 +530,18 @@ impl Controller {
             }
         }
 
-        // Bundles first: they are the default source, so the operator sees
-        // something usable before the legacy catalog has been walked.
         self.load_index();
         self.load_local();
-        self.refresh_catalog();
+        // The custom flow's catalog is a dozen requests or more, none of which
+        // a bundle install needs, so it waits until that flow is wanted: started
+        // on, or opened at least once (after which a Refresh re-reads it too).
+        let custom_wanted = {
+            let s = self.state.lock().unwrap();
+            s.selection.mode == InstallMode::Custom || s.custom_catalog != LoadState::Idle
+        };
+        if custom_wanted {
+            self.refresh_catalog();
+        }
 
         // Auto-select the newest build of the first channel so a plain run has a
         // complete selection without any drilling.
@@ -566,9 +578,14 @@ impl Controller {
 
     /// Query the image server and any removable-media mirror for U-Boot and
     /// snapshot builds, newest first. Feeds the *custom development build* flow.
+    ///
+    /// Only the newest [`Config::custom_builds`] of each are listed: every build
+    /// listed is a manifest to read once it is on screen, and choosing a build
+    /// from further back is rare enough to be a job for `--custom-builds`.
     fn refresh_catalog(&self) {
+        self.update(|s| s.custom_catalog = LoadState::Loading);
         let board_id = self.snapshot().board.board_id;
-        const LIMIT: usize = 100;
+        let limit = self.config.custom_builds;
 
         let server = catalog::Origin::Server {
             base: self.config.server_url.clone(),
@@ -617,13 +634,13 @@ impl Controller {
         let mut mcu_builds: Vec<ImageBuild> = Vec::new();
         let mut snapshot_builds: Vec<SnapshotBuild> = Vec::new();
         for origin in &origins {
-            uboot_builds.extend(catalog::uboot_builds(origin, &board_dir, LIMIT));
-            boot_menu_builds.extend(catalog::boot_menu_builds(origin, &board_dir, LIMIT));
-            recovery_builds.extend(catalog::recovery_builds(origin, &board_dir, LIMIT));
+            uboot_builds.extend(catalog::uboot_builds(origin, &board_dir, limit));
+            boot_menu_builds.extend(catalog::boot_menu_builds(origin, &board_dir, limit));
+            recovery_builds.extend(catalog::recovery_builds(origin, &board_dir, limit));
             if let Some(target) = &mcu_target {
-                mcu_builds.extend(catalog::mcu_builds(origin, target, LIMIT));
+                mcu_builds.extend(catalog::mcu_builds(origin, target, limit));
             }
-            snapshot_builds.extend(catalog::snapshot_builds(origin, LIMIT));
+            snapshot_builds.extend(catalog::snapshot_builds(origin, limit));
         }
         // Newest first across all origins, then cap.
         uboot_builds.sort_by(|a, b| b.mtime.cmp(&a.mtime));
@@ -631,11 +648,19 @@ impl Controller {
         recovery_builds.sort_by(|a, b| b.mtime.cmp(&a.mtime));
         mcu_builds.sort_by(|a, b| b.mtime.cmp(&a.mtime));
         snapshot_builds.sort_by(|a, b| b.mtime.cmp(&a.mtime));
-        uboot_builds.truncate(LIMIT);
-        boot_menu_builds.truncate(LIMIT);
-        recovery_builds.truncate(LIMIT);
-        mcu_builds.truncate(LIMIT);
-        snapshot_builds.truncate(LIMIT);
+        uboot_builds.truncate(limit);
+        boot_menu_builds.truncate(limit);
+        recovery_builds.truncate(limit);
+        mcu_builds.truncate(limit);
+        snapshot_builds.truncate(limit);
+        // The listings say nothing about why they came back empty, so an empty
+        // catalog from an unreachable server is told apart by the device types
+        // it would have offered too.
+        let outcome = if supported.is_empty() && uboot_builds.is_empty() {
+            LoadState::Failed("the image catalog could not be read".to_string())
+        } else {
+            LoadState::Loaded
+        };
 
         self.log(format!(
             "catalog: {} u-boot, {} boot menu, {} recovery, {} mcu, {} snapshot build(s)",
@@ -647,6 +672,7 @@ impl Controller {
         ));
 
         self.update(|s| {
+            s.custom_catalog = outcome;
             s.uboot_builds = uboot_builds;
             s.boot_menu_builds = boot_menu_builds;
             s.recovery_builds = recovery_builds;
@@ -762,6 +788,16 @@ impl Controller {
             match &req {
                 LoadRequest::Index => this.load_index(),
                 LoadRequest::Local => this.load_local(),
+                // Opening the custom flow again re-reads nothing it already
+                // has: that is what Refresh is for.
+                LoadRequest::Catalog => {
+                    if matches!(
+                        this.snapshot().custom_catalog,
+                        LoadState::Idle | LoadState::Failed(_)
+                    ) {
+                        this.refresh_catalog();
+                    }
+                }
                 LoadRequest::Bundle(id) => this.load_bundle(id),
                 LoadRequest::UbootContents(id) => this.load_uboot_contents(id),
                 LoadRequest::BootMenuContents(id) => this.load_boot_menu_contents(id),
@@ -1940,6 +1976,56 @@ mod tests {
             root: root.to_string_lossy().into_owned(),
         };
         catalog::mcu_builds(&origin, "f1", 100)
+    }
+
+    #[test]
+    fn the_custom_catalog_waits_for_its_flow_and_lists_a_handful() {
+        // An image server, as a directory, publishing a dozen U-Boot builds.
+        let root = std::env::temp_dir().join("flipperos-controller-catalog");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("u-boot")).unwrap();
+        let dirs: Vec<String> = (10..22)
+            .map(|day| {
+                format!(r#"{{ "name": "u={day:04x}/", "mtime": "2026-11-{day}T00:00:00Z" }}"#)
+            })
+            .collect();
+        std::fs::write(
+            root.join("u-boot/manifest.json"),
+            format!(r#"{{ "directories": [ {} ] }}"#, dirs.join(", ")),
+        )
+        .unwrap();
+        let config = Config {
+            server_url: root.to_string_lossy().into_owned(),
+            bundle_index_url: root.join("no-index.json").to_string_lossy().into_owned(),
+            ..fixture_config("flipperos-controller-catalog", false)
+        };
+
+        // A bundle install reads none of it, however often it refreshes.
+        let ctrl = Controller::new(config.clone());
+        ctrl.refresh_sources();
+        assert_eq!(ctrl.snapshot().custom_catalog, LoadState::Idle);
+        assert!(ctrl.snapshot().uboot_builds.is_empty());
+
+        // Opening the flow reads it: the newest few, not the whole history.
+        ctrl.refresh_catalog();
+        let s = ctrl.snapshot();
+        assert_eq!(s.custom_catalog, LoadState::Loaded);
+        assert_eq!(s.uboot_builds.len(), config.custom_builds);
+        assert_eq!(s.uboot_builds[0].mtime, "2026-11-21T00:00:00Z");
+        // From then on a Refresh keeps it current.
+        ctrl.update(|s| s.uboot_builds.clear());
+        ctrl.refresh_sources();
+        assert_eq!(ctrl.snapshot().uboot_builds.len(), config.custom_builds);
+
+        // Starting on the custom flow reads it straight away.
+        let ctrl = Controller::new(Config {
+            mode: InstallMode::Custom,
+            custom_builds: 3,
+            ..config
+        });
+        ctrl.refresh_sources();
+        assert_eq!(ctrl.snapshot().custom_catalog, LoadState::Loaded);
+        assert_eq!(ctrl.snapshot().uboot_builds.len(), 3);
     }
 
     #[test]
