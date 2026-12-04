@@ -28,11 +28,20 @@ pub struct Link {
     pub carrier: bool,
     /// Its IPv4 address, once DHCP has given it one.
     pub addr: Option<Ipv4Addr>,
+    /// No carrier yet, but too soon to say there is no cable: a link takes a
+    /// few seconds to negotiate once brought up. Set by the watcher, which
+    /// knows how long it has been.
+    pub connecting: bool,
 }
+
+/// How long a link may go without a carrier before that means no cable.
+pub const NEGOTIATION_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// What the installer can see of its ways to an update source.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Connectivity {
+    /// Whether this has been looked at yet, or is the empty default.
+    pub checked: bool,
     /// Ethernet interfaces, the USB link to a host excluded.
     pub links: Vec<Link>,
     /// Whether one of [`Self::links`] carries a default route.
@@ -94,16 +103,20 @@ pub fn source_status(s: &AppState) -> SourceStatus {
 
 fn network_status(s: &AppState) -> String {
     let c = &s.connectivity;
+    if !c.checked {
+        return "checking the network\u{2026}".to_string();
+    }
     // The link that has got furthest speaks for all of them.
     let best = c
         .links
         .iter()
-        .max_by_key(|l| (l.carrier && l.addr.is_some(), l.carrier));
+        .max_by_key(|l| (l.carrier && l.addr.is_some(), l.carrier, l.connecting));
     let Some(link) = best else {
         return "no Ethernet port".to_string();
     };
     let name = &link.name;
     match link.addr {
+        _ if !link.carrier && link.connecting => format!("{name}: connecting\u{2026}"),
         _ if !link.carrier => "no cable plugged in".to_string(),
         None => format!("{name}: waiting for an address"),
         Some(addr) if !c.default_route => format!("{name} {addr}: no route out"),
@@ -148,11 +161,13 @@ pub fn poll(excluded: &[String]) -> Connectivity {
         .map(|name| Link {
             carrier: carrier(&name),
             addr: addrs.iter().find(|(n, _)| n == &name).map(|(_, a)| *a),
+            connecting: false,
             name,
         })
         .collect();
     let names: Vec<String> = links.iter().map(|l| l.name.clone()).collect();
     Connectivity {
+        checked: true,
         default_route: has_default_route(
             &fs::read_to_string("/proc/net/route").unwrap_or_default(),
             &names,
@@ -273,6 +288,7 @@ usb0\t00F1A8C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0
             name: "eth0".into(),
             carrier,
             addr,
+            connecting: false,
         };
         let mut c = Connectivity {
             links: vec![link(true, Some(Ipv4Addr::new(192, 168, 1, 23)))],
@@ -308,23 +324,25 @@ usb0\t00F1A8C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0
     #[test]
     fn the_window_waits_for_a_source_and_no_longer() {
         use crate::core::model::Phase;
-        let mut s = AppState {
-            phase: Phase::Searching,
-            ..AppState::default()
-        };
-        // The first look at the network is still out: nothing to say yet.
-        assert!(!s.awaiting_source());
-        // It came back empty: now there is.
-        s.index_failures = 1;
+        // It is the first thing on screen, before anything has been looked at.
+        let mut s = AppState::default();
+        assert_eq!(s.phase, Phase::Discovering);
         assert!(s.awaiting_source());
-        // And it stays up while the search ends with nothing.
+        // It stays up through the search, and once that ends with nothing.
+        s.phase = Phase::Searching;
+        assert!(s.awaiting_source());
         s.phase = Phase::Ready;
         assert!(s.awaiting_source());
-        // A drive with a bundle on it is a source: the window goes.
+        // A drive with a bundle on it is a source: the window goes, but only
+        // once the search that found it is over, so the menus never come up
+        // with a bundle still being resolved.
         std::sync::Arc::make_mut(&mut s.catalog)
             .local
             .items
             .push(local_bundle());
+        s.phase = Phase::Searching;
+        assert!(s.awaiting_source());
+        s.phase = Phase::Ready;
         assert!(!s.awaiting_source());
         std::sync::Arc::make_mut(&mut s.catalog).local.items.clear();
         // An upload or an install takes the screen over.
@@ -340,22 +358,32 @@ usb0\t00F1A8C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0
     fn the_window_says_how_far_the_network_has_got() {
         let mut s = AppState::default();
         let net = |s: &AppState| source_status(s).network;
+        // Not looked at yet: no claims about ports or cables.
+        assert_eq!(net(&s), "checking the network\u{2026}");
+        s.connectivity.checked = true;
         assert_eq!(net(&s), "no Ethernet port");
         let mut c = Connectivity {
+            checked: true,
             links: vec![
                 Link {
                     name: "eth0".into(),
                     carrier: false,
                     addr: None,
+                    connecting: false,
                 },
                 Link {
                     name: "eth1".into(),
                     carrier: false,
                     addr: None,
+                    connecting: true,
                 },
             ],
             ..Connectivity::default()
         };
+        // A link brought up moments ago may still be negotiating.
+        s.connectivity = c.clone();
+        assert_eq!(net(&s), "eth1: connecting\u{2026}");
+        c.links[1].connecting = false;
         s.connectivity = c.clone();
         assert_eq!(net(&s), "no cable plugged in");
         c.links[1].carrier = true;
