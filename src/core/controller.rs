@@ -98,6 +98,22 @@ type Subscriber = Box<dyn Fn(AppState) + Send + 'static>;
 /// so the core can shut the whole app down without knowing what a frontend is.
 type ExitHook = Box<dyn Fn() + Send + 'static>;
 
+/// How the provisioning of the UFS device behind a whole-disk node is read:
+/// `(disk, scheme, scheme origin)` in, the comparison against the scheme out, or
+/// why it could not be read.
+type UfsProbe =
+    Box<dyn Fn(&str, &provision::Scheme, &str) -> Result<provision::Status, String> + Send + Sync>;
+
+/// The real [`UfsProbe`]: the device's descriptors over its BSG endpoint.
+fn probe_disk(
+    disk: &str,
+    scheme: &provision::Scheme,
+    origin: &str,
+) -> Result<provision::Status, String> {
+    let target = provision::Target::for_disk(disk).map_err(|e| probe_failure(disk, &e))?;
+    provision::probe(&target, scheme, origin).map_err(|e| probe_failure(disk, &e))
+}
+
 pub struct Controller {
     state: Mutex<AppState>,
     subscribers: Mutex<Vec<Subscriber>>,
@@ -122,6 +138,10 @@ pub struct Controller {
     /// The SHA-256 of files written into the scratch directory, taken as they
     /// were written, by absolute path. See [`Controller::note_unpacked`].
     unpacked: Mutex<HashMap<PathBuf, Unpacked>>,
+    /// Reads a UFS target's provisioning when Install is pressed. Always
+    /// [`probe_disk`] outside tests, which have no device to read and drive the
+    /// install's UFS gate through a stand-in instead.
+    ufs_probe: UfsProbe,
 }
 
 /// A file's digest as it was written, and how the file looked then.
@@ -203,7 +223,23 @@ impl Controller {
             extra_bundles: Mutex::new(Vec::new()),
             searching: AtomicBool::new(false),
             unpacked: Mutex::new(HashMap::new()),
+            ufs_probe: Box::new(probe_disk),
         })
+    }
+
+    /// A controller whose UFS provisioning reads come from `probe` instead of a
+    /// device.
+    #[cfg(test)]
+    fn with_ufs_probe(
+        config: Config,
+        probe: impl Fn(&str, &provision::Scheme, &str) -> Result<provision::Status, String>
+            + Send
+            + Sync
+            + 'static,
+    ) -> Arc<Self> {
+        let mut ctrl = Arc::into_inner(Self::new(config)).expect("not shared yet");
+        ctrl.ufs_probe = Box::new(probe);
+        Arc::new(ctrl)
     }
 
     /// Remember the SHA-256 of every file just unpacked into `dest`, by path
@@ -1186,7 +1222,7 @@ impl Controller {
         let provisioned = status.is_provisioned();
         let device = status.target.label();
         let prompt = match (provisioned, offer) {
-            (false, Offer::Prompt) => Some(reprovision_prompt(&status)),
+            (false, Offer::Prompt) => Some(reprovision_prompt(&status, false)),
             _ => None,
         };
         let disk = target.disk.clone();
@@ -1212,12 +1248,12 @@ impl Controller {
                 "{device}: --reprovision-ufs given, reprovisioning without asking"
             ));
             self.dismiss_prompt();
-            self.start_reprovision(target.clone());
+            self.start_reprovision(target.clone(), false);
         } else if offer == Offer::ReportOnly {
             // Say where the offer lives, since it is not being made here.
             self.log(format!(
-                "{device} is not provisioned for FlipperOS; reprovision it from the \
-                 target-device menu, or pick another target"
+                "{device} is not provisioned for FlipperOS; Install will offer to \
+                 reprovision it, or pick another target"
             ));
         }
     }
@@ -1240,7 +1276,7 @@ impl Controller {
                     this.update(|s| s.ufs = Some(status));
                 }
                 Ok(status) => {
-                    let prompt = reprovision_prompt(&status);
+                    let prompt = reprovision_prompt(&status, false);
                     this.update(|s| {
                         s.ufs = Some(status);
                         s.prompt = Some(prompt);
@@ -1261,7 +1297,10 @@ impl Controller {
             return;
         };
         match prompt.kind {
-            PromptKind::ReprovisionUfs { target } => self.start_reprovision(target),
+            PromptKind::ReprovisionUfs {
+                target,
+                then_install,
+            } => self.start_reprovision(target, then_install),
         }
     }
 
@@ -1280,23 +1319,56 @@ impl Controller {
         taken
     }
 
-    /// Rewrite a UFS target's logical units on a worker thread. Destructive on a
-    /// device that holds data, so it only ever runs from a confirmed prompt or
-    /// `--reprovision-ufs`.
-    fn start_reprovision(self: &Arc<Self>, target: provision::Target) {
-        if self.snapshot().phase.is_busy() {
-            self.log("cannot reprovision while another operation is running");
-            return;
+    /// Rewrite a UFS target's logical units on a worker thread, and with
+    /// `then_install` go straight on to the install the operator asked for.
+    /// Destructive on a device that holds data, so it only ever runs from a
+    /// confirmed prompt or `--reprovision-ufs`.
+    ///
+    /// The installer is claimed before the thread starts, under the same lock
+    /// that checks it is free, so two confirmations cannot both start one.
+    fn start_reprovision(self: &Arc<Self>, target: provision::Target, then_install: bool) {
+        {
+            let mut state = self.state.lock().unwrap();
+            if state.phase.is_busy() {
+                drop(state);
+                self.log("cannot reprovision while another operation is running");
+                return;
+            }
+            state.phase = Phase::Provisioning;
         }
+        self.notify();
         let this = Arc::clone(self);
         std::thread::spawn(move || {
-            let _ = this.reprovision(&target);
+            if this.reprovision(&target).is_err() {
+                return;
+            }
+            if !then_install {
+                this.end_provisioning();
+                return;
+            }
+            // Straight from Provisioning to Installing, so nothing else can
+            // start in between.
+            if let Err(e) = this.start_install_from(Some(Phase::Provisioning)) {
+                this.log(format!("cannot start install: {e}"));
+                this.end_provisioning();
+            }
+        });
+    }
+
+    /// Hand the installer back once a reprovision is over, unless something
+    /// else has taken it since.
+    fn end_provisioning(&self) {
+        self.update(|s| {
+            if s.phase == Phase::Provisioning {
+                s.phase = Phase::Ready;
+            }
         });
     }
 
     /// Rewrite a UFS target's logical units on the calling thread, and
     /// re-enumerate storage afterwards. The caller has checked the installer is
-    /// free.
+    /// free, and decides what it does next: on success it is left in
+    /// [`Phase::Provisioning`].
     fn reprovision(self: &Arc<Self>, target: &provision::Target) -> Result<(), String> {
         self.set_phase(Phase::Provisioning);
         let (scheme, origin) = provision::Scheme::resolve(&self.config);
@@ -1306,7 +1378,6 @@ impl Controller {
                 // rescan, or — on a device that had none — appeared for the first
                 // time, so the device list has to be rebuilt.
                 self.rediscover_storage(target);
-                self.set_phase(Phase::Ready);
                 Ok(())
             }
             Err(e) => {
@@ -1450,29 +1521,108 @@ impl Controller {
 
     // --- Installation ----------------------------------------------------
 
-    /// Kick off the installation on a background thread. Progress and log
-    /// updates are pushed to both frontends via the subscriber mechanism.
+    /// Install what the operator selected in the menus, on a background thread.
+    /// Progress and log updates are pushed to both frontends via the subscriber
+    /// mechanism.
+    ///
+    /// A UFS target is checked against the provisioning scheme first, whoever
+    /// chose it. One that does not match cannot hold an installation, and the
+    /// install would only find that out at its first guard. So instead of
+    /// starting, this raises the offer to reprovision it, and confirming that
+    /// goes on to install. With `--reprovision-ufs` it reprovisions without
+    /// asking. Reading the device takes a round trip to it, so all of this runs
+    /// off the caller's thread.
     pub fn start_install(self: &Arc<Self>) {
+        {
+            let state = self.state.lock().unwrap();
+            let refused = if state.phase.is_busy() {
+                Some(format!("the installer is busy ({})", state.phase.label()))
+            } else if !state.selection_complete() {
+                Some("incomplete selection".to_string())
+            } else {
+                None
+            };
+            drop(state);
+            if let Some(e) = refused {
+                self.log(format!("cannot start install: {e}"));
+                return;
+            }
+        }
+        let this = Arc::clone(self);
+        std::thread::spawn(move || this.install_or_offer_reprovision());
+    }
+
+    /// The worker half of [`Self::start_install`].
+    fn install_or_offer_reprovision(self: &Arc<Self>) {
+        let status = match self.probe_selected_ufs() {
+            Ok(status) => status,
+            // Not fatal: the install's own boot-LU guard still refuses a device
+            // the bootloader cannot be written to.
+            Err(e) => {
+                self.log(e);
+                None
+            }
+        };
+        if let Some(status) = status.filter(|s| !s.is_provisioned()) {
+            let target = status.target.clone();
+            if self.config.ufs_reprovision {
+                self.log(format!(
+                    "{}: --reprovision-ufs given, reprovisioning before installing",
+                    target.label()
+                ));
+                self.start_reprovision(target, true);
+            } else {
+                let prompt = reprovision_prompt(&status, true);
+                self.update(|s| s.prompt = Some(prompt));
+            }
+            return;
+        }
         if let Err(e) = self.try_start_install() {
             self.log(format!("cannot start install: {e}"));
         }
+    }
+
+    /// Read how the selected target's UFS device compares to the scheme, and
+    /// publish it. `None` for a target that is not UFS, or with the check off.
+    fn probe_selected_ufs(&self) -> Result<Option<provision::Status>, String> {
+        if !self.config.ufs_check {
+            return Ok(None);
+        }
+        let Some(path) = self
+            .snapshot()
+            .target()
+            .filter(|d| d.kind == StorageKind::Ufs)
+            .map(|d| d.path.clone())
+        else {
+            return Ok(None);
+        };
+        let (scheme, origin) = provision::Scheme::resolve(&self.config);
+        let status = (self.ufs_probe)(&path, &scheme, &origin)?;
+        self.update(|s| {
+            if s.selection.target_device.as_deref() == Some(path.as_str()) {
+                s.ufs = Some(status.clone());
+            }
+        });
+        Ok(Some(status))
     }
 
     /// Start the installation, or say why it cannot start.
     ///
     /// The check and the move to [`Phase::Installing`] happen under one lock, so
     /// of two requests racing each other — a double submit, or two frontends
-    /// pressing Install at once — exactly one starts a run.
+    /// pressing Install at once — exactly one starts a run. Unlike
+    /// [`Self::start_install`] this does not look at the target's provisioning.
     pub fn try_start_install(self: &Arc<Self>) -> Result<(), String> {
-        self.start_install_from(false)
+        self.start_install_from(None)
     }
 
-    /// [`Self::try_start_install`], optionally taking over from an upload in
-    /// [`Phase::Receiving`] — which only the upload's own request may do.
-    fn start_install_from(self: &Arc<Self>, receiving: bool) -> Result<(), String> {
+    /// [`Self::try_start_install`], optionally taking the installer over from
+    /// `handover` — an upload in [`Phase::Receiving`] or a reprovision in
+    /// [`Phase::Provisioning`] — which only the operation holding it may do.
+    fn start_install_from(self: &Arc<Self>, handover: Option<Phase>) -> Result<(), String> {
         {
             let mut state = self.state.lock().unwrap();
-            let handover = receiving && state.phase == Phase::Receiving;
+            let handover = handover.as_ref() == Some(&state.phase);
             if state.phase.is_busy() && !handover {
                 return Err(format!("the installer is busy ({})", state.phase.label()));
             }
@@ -1583,7 +1733,7 @@ impl Controller {
         }
         self.ensure_ufs_ready(req.reprovision_ufs)?;
 
-        self.start_install_from(true)
+        self.start_install_from(Some(Phase::Receiving))
     }
 
     /// Bring the target's UFS device in line before a headless install, which
@@ -1591,14 +1741,16 @@ impl Controller {
     ///
     /// With `reprovision` a mismatched target is rewritten, and with no target
     /// at all a blank UFS device is provisioned (which is what creates one).
-    /// Without it a mismatch is only reported, as for a target the operator did
-    /// not pick, and the install goes ahead on the layout the device has.
+    /// Without it a mismatch refuses the request: the install would only fail
+    /// at its first guard, and the caller can still resend it asking for the
+    /// reprovision.
     fn ensure_ufs_ready(self: &Arc<Self>, reprovision: bool) -> Result<(), String> {
         if !self.config.ufs_check {
             return Ok(());
         }
         let state = self.snapshot();
-        let target = match &state.selection.target_device {
+        let (scheme, origin) = provision::Scheme::resolve(&self.config);
+        let status = match &state.selection.target_device {
             Some(path) => {
                 let is_ufs = state
                     .devices
@@ -1607,22 +1759,20 @@ impl Controller {
                 if !is_ufs {
                     return Ok(());
                 }
-                provision::Target::for_disk(path).map_err(|e| probe_failure(path, &e))?
+                (self.ufs_probe)(path, &scheme, &origin)?
             }
             None if reprovision => match ufs::endpoints()
                 .iter()
                 .map(provision::Target::for_endpoint)
                 .find(|t| t.disk.is_none())
             {
-                Some(blank) => blank,
+                Some(blank) => provision::probe(&blank, &scheme, &origin)
+                    .map_err(|e| probe_failure(&blank.label(), &e))?,
                 None => return Err("no target device".to_string()),
             },
             None => return Err("no target device".to_string()),
         };
-
-        let (scheme, origin) = provision::Scheme::resolve(&self.config);
-        let status = provision::probe(&target, &scheme, &origin)
-            .map_err(|e| probe_failure(&target.label(), &e))?;
+        let target = status.target.clone();
         for line in status.report() {
             self.log(line);
         }
@@ -1632,17 +1782,25 @@ impl Controller {
             return Ok(());
         }
         if !reprovision {
-            self.log(format!(
-                "warning: {} is not provisioned for FlipperOS; installing onto it as it is",
+            return Err(format!(
+                "{} is not provisioned for FlipperOS; send ufs=reprovision to rewrite it \
+                 (everything on it is lost)",
                 target.label()
             ));
-            return Ok(());
         }
         self.log(format!(
             "{}: reprovisioning, as the request asked",
             target.label()
         ));
-        self.reprovision(&target)?;
+        let done = self.reprovision(&target);
+        // The upload still holds the installer, and its own request is what
+        // takes it on to the install.
+        self.update(|s| {
+            if s.phase == Phase::Provisioning {
+                s.phase = Phase::Receiving;
+            }
+        });
+        done?;
         if self.snapshot().selection.target_device.is_none() {
             return Err("no target device after provisioning".to_string());
         }
@@ -1652,17 +1810,26 @@ impl Controller {
 
 /// The prompt offering to bring a UFS target to the Flipper scheme. Built in one
 /// place so the wording cannot drift between the paths that raise it.
-fn reprovision_prompt(status: &provision::Status) -> Prompt {
+///
+/// With `then_install` it is the Install action that raised it, and confirming
+/// goes on to install once the device is rewritten, so the title says both.
+fn reprovision_prompt(status: &provision::Status, then_install: bool) -> Prompt {
+    let verb = if status.is_blank() {
+        "Provision"
+    } else {
+        "Reprovision"
+    };
     Prompt {
         kind: PromptKind::ReprovisionUfs {
             target: status.target.clone(),
+            then_install,
         },
         // A device with no logical units is being set up, not rewritten, and the
         // title should not imply there is something there to lose.
-        title: if status.is_blank() {
-            "Provision UFS?".to_string()
+        title: if then_install {
+            format!("{verb} UFS and install?")
         } else {
-            "Reprovision UFS?".to_string()
+            format!("{verb} UFS?")
         },
         lines: status.prompt_lines(),
         // Both captions have to fit a 48 px soft-button slot on the device's
@@ -1724,6 +1891,7 @@ mod tests {
             s.prompt = Some(Prompt {
                 kind: PromptKind::ReprovisionUfs {
                     target: provision::Target::for_test("/dev/sda"),
+                    then_install: true,
                 },
                 title: "Reprovision UFS?".to_string(),
                 lines: vec!["ALL DATA WILL BE LOST.".to_string()],
@@ -1876,9 +2044,8 @@ mod tests {
         assert_eq!(ctrl.snapshot().phase, Phase::Installing);
     }
 
-    /// An unpacked bundle with a generic U-Boot and two profiles, and a
-    /// controller that sees one eMMC to install it onto.
-    fn headless_fixture(name: &str) -> (Arc<Controller>, String) {
+    /// An unpacked bundle with a generic U-Boot and two profiles.
+    fn bundle_fixture(name: &str) -> String {
         let root = std::env::temp_dir().join(name);
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
@@ -1891,27 +2058,158 @@ mod tests {
                  { "path": "profile-packs/Router_9_stock_inc_pack.zst", "size": 3 } ] }"#,
         )
         .unwrap();
-        let ctrl = Controller::new(Config {
+        root.to_string_lossy().into_owned()
+    }
+
+    fn fixture_config(name: &str, ufs_check: bool) -> Config {
+        Config {
             automount: false,
-            ufs_check: false,
+            ufs_check,
             cache_dir: std::env::temp_dir()
                 .join(format!("{name}-cache"))
                 .to_string_lossy()
                 .into_owned(),
             ..Config::default()
+        }
+    }
+
+    fn fake_device(path: &str, kind: StorageKind) -> StorageDevice {
+        StorageDevice {
+            path: path.into(),
+            kind,
+            model: "fake".into(),
+            size_bytes: 32 << 30,
+            removable: false,
+            logical_block_size: 512,
+        }
+    }
+
+    /// An unpacked bundle with a generic U-Boot and two profiles, and a
+    /// controller that sees one eMMC to install it onto.
+    fn headless_fixture(name: &str) -> (Arc<Controller>, String) {
+        let root = bundle_fixture(name);
+        let ctrl = Controller::new(fixture_config(name, false));
+        ctrl.update(|s| {
+            s.phase = Phase::Ready;
+            s.devices = vec![fake_device("/dev/fake-emmc", StorageKind::Emmc)];
+        });
+        (ctrl, root)
+    }
+
+    /// The hands-off flow up to Install: the installer found one target and
+    /// selected it itself, and the bundle is picked, the way a plain run leaves
+    /// things. The target's UFS provisioning reads as the Foresee's, as shipped
+    /// or provisioned; `probes` counts the reads.
+    fn hands_off_fixture(
+        name: &str,
+        kind: StorageKind,
+        provisioned: bool,
+        probes: &Arc<AtomicUsize>,
+    ) -> Arc<Controller> {
+        let root = bundle_fixture(name);
+        let counter = Arc::clone(probes);
+        let ctrl = Controller::with_ufs_probe(fixture_config(name, true), move |disk, _, _| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Ok(provision::Status::foresee_for_test(disk, provisioned))
         });
         ctrl.update(|s| {
             s.phase = Phase::Ready;
-            s.devices = vec![StorageDevice {
-                path: "/dev/fake-emmc".into(),
-                kind: StorageKind::Emmc,
-                model: "fake".into(),
-                size_bytes: 32 << 30,
-                removable: false,
-                logical_block_size: 512,
-            }];
+            s.devices = vec![fake_device("/dev/fake-target", kind)];
+            s.selection.target_device = Some("/dev/fake-target".into());
         });
-        (ctrl, root.to_string_lossy().into_owned())
+        ctrl.extra_bundles.lock().unwrap().push(root.clone());
+        ctrl.load_local();
+        ctrl.update(|s| {
+            s.selection.mode = InstallMode::Bundle;
+            s.selection.bundle = Some(root.clone());
+        });
+        ctrl.load_bundle(&root);
+        assert!(ctrl.snapshot().can_install(), "the fixture is installable");
+        ctrl
+    }
+
+    /// Wait for Install's worker to either raise a prompt or start a run.
+    fn wait_for_install_outcome(ctrl: &Controller) {
+        for _ in 0..200 {
+            let s = ctrl.snapshot();
+            if s.prompt.is_some() || s.phase != Phase::Ready {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("Install neither prompted nor started");
+    }
+
+    #[test]
+    fn install_offers_to_reprovision_an_auto_selected_ufs_target() {
+        // Issue #3: the target was picked by the installer, never by the
+        // operator, so its startup probe only reported. Install must still ask
+        // before going anywhere near the device.
+        let probes = Arc::new(AtomicUsize::new(0));
+        let ctrl = hands_off_fixture(
+            "flipperos-controller-hands-off-ufs",
+            StorageKind::Ufs,
+            false,
+            &probes,
+        );
+        ctrl.start_install();
+        wait_for_install_outcome(&ctrl);
+
+        let s = ctrl.snapshot();
+        assert_eq!(probes.load(Ordering::SeqCst), 1, "Install reads the device");
+        assert_eq!(s.phase, Phase::Ready, "nothing starts before the answer");
+        let prompt = s.prompt.clone().expect("the reprovisioning offer");
+        assert_eq!(prompt.title, "Reprovision UFS and install?");
+        assert!(
+            prompt.lines[0].contains("WILL BE PERMANENTLY LOST"),
+            "{prompt:?}"
+        );
+        assert!(matches!(
+            prompt.kind,
+            PromptKind::ReprovisionUfs {
+                then_install: true,
+                ..
+            }
+        ));
+        // The summary says what Install is going to do, now that it is known.
+        assert_eq!(s.install_status_label(), "reprovision");
+
+        // Declining leaves the device alone and the installer idle.
+        ctrl.dismiss_prompt();
+        assert_eq!(ctrl.snapshot().phase, Phase::Ready);
+    }
+
+    #[test]
+    fn install_goes_ahead_on_a_provisioned_ufs_target() {
+        let probes = Arc::new(AtomicUsize::new(0));
+        let ctrl = hands_off_fixture(
+            "flipperos-controller-hands-off-provisioned",
+            StorageKind::Ufs,
+            true,
+            &probes,
+        );
+        ctrl.start_install();
+        wait_for_install_outcome(&ctrl);
+        assert_eq!(probes.load(Ordering::SeqCst), 1);
+        assert!(ctrl.snapshot().prompt.is_none(), "nothing to ask");
+        wait_until_idle(&ctrl);
+        assert_ne!(ctrl.snapshot().phase, Phase::Ready, "the run happened");
+    }
+
+    #[test]
+    fn install_never_probes_a_target_that_is_not_ufs() {
+        let probes = Arc::new(AtomicUsize::new(0));
+        let ctrl = hands_off_fixture(
+            "flipperos-controller-hands-off-emmc",
+            StorageKind::Emmc,
+            false,
+            &probes,
+        );
+        ctrl.start_install();
+        wait_for_install_outcome(&ctrl);
+        wait_until_idle(&ctrl);
+        assert_eq!(probes.load(Ordering::SeqCst), 0);
+        assert!(ctrl.snapshot().prompt.is_none());
     }
 
     fn wait_until_idle(ctrl: &Controller) {

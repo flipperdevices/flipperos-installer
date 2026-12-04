@@ -778,6 +778,9 @@ pub enum PromptKind {
     /// the operator was shown.
     ReprovisionUfs {
         target: crate::core::provision::Target,
+        /// Raised by Install, so the install follows once the device is
+        /// rewritten.
+        then_install: bool,
     },
 }
 
@@ -875,14 +878,33 @@ impl AppState {
     }
 
     /// Short label for the "Install" summary row shared by both frontends:
-    /// "in progress" during a healthy run, "ready" when a run can be started,
-    /// else "incomplete" (a selection is still missing).
+    /// "in progress" during a healthy run, "reprovision" when a run can be
+    /// started but its UFS target has to be rewritten first (Install offers
+    /// that), "ready" when a run can simply be started, else "incomplete" (a
+    /// selection is still missing).
     pub fn install_status_label(&self) -> &'static str {
         match self.phase {
             Phase::Installing => "in progress",
+            _ if self.can_install() && self.ufs_needs_reprovision() => "reprovision",
             _ if self.can_install() => "ready",
             _ => "incomplete",
         }
+    }
+
+    /// Whether the selected target is a UFS device that the last probe found
+    /// not matching the Flipper scheme.
+    pub fn ufs_needs_reprovision(&self) -> bool {
+        self.target()
+            .filter(|d| d.kind == StorageKind::Ufs)
+            .is_some_and(|d| self.ufs_unprovisioned(&d.path))
+    }
+
+    /// Whether the last UFS probe describes `disk` and found it not matching the
+    /// Flipper scheme. `false` when nothing about `disk` is known.
+    pub fn ufs_unprovisioned(&self, disk: &str) -> bool {
+        self.ufs
+            .as_ref()
+            .is_some_and(|st| st.target.disk.as_deref() == Some(disk) && !st.is_provisioned())
     }
 
     /// The currently selected target device, if any.

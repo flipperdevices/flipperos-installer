@@ -1170,6 +1170,43 @@ impl Target {
     }
 }
 
+#[cfg(test)]
+impl Status {
+    /// What a probe of the Foresee 64 GB behind `disk` reports: as it ships —
+    /// one big logical unit, no boot LUs, booting nothing — or, with
+    /// `provisioned`, after the scheme has been written to it.
+    pub(crate) fn foresee_for_test(disk: &str, provisioned: bool) -> Status {
+        use crate::core::ufs::tests::{
+            unhex, FORESEE64_CONFIG, FORESEE64_DEVICE, FORESEE64_GEOMETRY,
+        };
+        let dev = DeviceDescriptor::parse(&unhex(FORESEE64_DEVICE)).expect("device descriptor");
+        let geo = GeometryDescriptor::parse(&unhex(FORESEE64_GEOMETRY)).expect("geometry");
+        let built = plan(&Scheme::embedded_default(), &dev, &geo).expect("plan");
+        let (current, boot_lun_en) = if provisioned {
+            (built.descriptor.clone(), built.boot_lun_en)
+        } else {
+            (
+                ConfigDescriptor::new(unhex(FORESEE64_CONFIG), &dev).expect("config"),
+                ufs::BOOT_LUN_NONE,
+            )
+        };
+        let mismatches = compare(&built, &current, boot_lun_en, &[]);
+        Status {
+            target: Target::for_test(disk),
+            scheme_origin: "built-in default".to_string(),
+            current: current.lus(),
+            plan: built,
+            boot_enable: current.boot_enable(),
+            boot_lun_en,
+            config_locked: false,
+            power_on_wp: false,
+            permanent_wp: false,
+            geometry: geo,
+            mismatches,
+        }
+    }
+}
+
 /// The block node of the logical unit holding the main filesystem — LU 0 by both
 /// our scheme and Rockchip's — falling back to whichever data LU has one.
 fn main_lu_node(host: u32) -> Option<String> {

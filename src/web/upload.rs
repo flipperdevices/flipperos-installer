@@ -264,7 +264,25 @@ fn precheck(state: &AppState, values: &FormValues) -> Result<(), Refusal> {
                  UFS device",
             ))
         }
-        _ => Ok(()),
+        // What the installer already knows about the target's provisioning. The
+        // request is checked again once the bundle is in, against the device
+        // itself; this only saves sending a bundle that would be refused.
+        _ => match values
+            .target
+            .as_deref()
+            .or(state.selection.target_device.as_deref())
+        {
+            Some(path) if !values.reprovision && state.ufs_unprovisioned(path) => {
+                Err(Refusal::new(
+                    422,
+                    format!(
+                        "{path} is not provisioned for FlipperOS; send ufs=reprovision to \
+                         rewrite it (everything on it is lost)"
+                    ),
+                ))
+            }
+            _ => Ok(()),
+        },
     }
 }
 
@@ -588,6 +606,43 @@ mod tests {
         assert_eq!(precheck(&s, &v).unwrap_err().status, 409);
         // Still looking for bundles, which an upload does not need.
         s.phase = crate::core::model::Phase::Searching;
+        assert!(precheck(&s, &v).is_ok());
+    }
+
+    #[test]
+    fn refuses_a_ufs_target_known_to_need_reprovisioning() {
+        let mut s = state();
+        s.devices.push(StorageDevice {
+            path: "/dev/sda".into(),
+            kind: StorageKind::Ufs,
+            model: "ufs".into(),
+            size_bytes: 1 << 36,
+            removable: false,
+            logical_block_size: 4096,
+        });
+        s.ufs = Some(crate::core::provision::Status::foresee_for_test(
+            "/dev/sda", false,
+        ));
+        let mut v = FormValues {
+            target: Some("/dev/sda".into()),
+            ..FormValues::default()
+        };
+        // Not before the bundle is sent: it would only be refused at the end.
+        let r = precheck(&s, &v).unwrap_err();
+        assert_eq!(r.status, 422);
+        assert!(r.msg.contains("ufs=reprovision"), "{}", r.msg);
+        // Named or selected, the same device is the same answer.
+        v.target = None;
+        s.selection.target_device = Some("/dev/sda".into());
+        assert_eq!(precheck(&s, &v).unwrap_err().status, 422);
+        // Asking for the rewrite is what lets it through.
+        v.reprovision = true;
+        assert!(precheck(&s, &v).is_ok());
+        // And a device that matches the scheme needs no asking.
+        v.reprovision = false;
+        s.ufs = Some(crate::core::provision::Status::foresee_for_test(
+            "/dev/sda", true,
+        ));
         assert!(precheck(&s, &v).is_ok());
     }
 }

@@ -263,7 +263,7 @@ curl -F target=/dev/sda -F profiles=Desktop,Router -F ufs=reprovision \
 
 | Path | Does |
 |---|---|
-| `POST`/`PUT /install` | Takes `target` (default: the current selection), `profiles` (default `all`) and `ufs` (`keep`, the default, or `reprovision`) with the bundle. Streams back the installation log as `text/plain`, ending in `status: done` or `status: failed: <reason>`. A request refused before the install starts gets a 4xx and `error: <reason>`: `409` when the installer is busy (still probing the hardware, or installing — but not merely looking for bundles of its own, which an upload does not wait for), `422` for a bundle or setting that cannot be installed, `507` when it does not fit. With `Expect: 100-continue` (which curl sends for large uploads) the query-string settings are checked before a byte of the bundle is sent. |
+| `POST`/`PUT /install` | Takes `target` (default: the current selection), `profiles` (default `all`) and `ufs` (`keep`, the default, or `reprovision`) with the bundle. Streams back the installation log as `text/plain`, ending in `status: done` or `status: failed: <reason>`. A request refused before the install starts gets a 4xx and `error: <reason>`: `409` when the installer is busy (still probing the hardware, or installing — but not merely looking for bundles of its own, which an upload does not wait for), `422` for a bundle or setting that cannot be installed — including a UFS target that does not match the provisioning scheme without `ufs=reprovision` — `507` when it does not fit. With `Expect: 100-continue` (which curl sends for large uploads) the query-string settings are checked before a byte of the bundle is sent. |
 | `GET /log` | The activity log; `?since=N` starts after line `N`, and it follows a running install to its end (`?follow=1`: until the client hangs up). |
 | `GET /status` | JSON: the installer's `version` and the commit it was built from (`revision`, `null` when unknown), phase, progress, board, MCU, devices, selection, `log_seq`, `can_reboot`, and `can_upload`, which says whether `/install` would take a bundle now — the thing to wait for before sending one. (`can_install` answers for the device's own menus, which also need a bundle selected there, so it stays false on an installer that found none of its own.) |
 | `POST /reboot` | Reboot into the installed system, once a real install is done. |
@@ -389,8 +389,14 @@ against the scheme in [config/flipperos-ufs.toml](config/flipperos-ufs.toml):
 
 If the layout differs in a way that matters — which units exist, their size,
 memory type or boot flag, whether the boot feature is on, or whether the boot ROM
-is pointed at a boot LU at all — both frontends raise a confirmation prompt.
-Reprovisioning is
+is pointed at a boot LU at all — both frontends raise a confirmation prompt. A
+target the operator picks by hand is offered this as soon as it is picked. One
+the installer picked by itself at startup is only reported then — an operator
+about to insert an SD card should not have to answer for the soldered-on UFS —
+and the Install row reads `reprovision`. Either way, pressing Install checks the
+target again and, if it still does not match, asks **Reprovision UFS and
+install?** instead of starting: confirming rewrites the device and goes straight
+on to the install, cancelling leaves it untouched. Reprovisioning is
 **destructive**: the device rebuilds its whole mapping and everything on it is
 lost. Differences that do not change what the device *is* (the WriteBooster size,
 data reliability, provisioning type) are logged and tolerated. The full report is
