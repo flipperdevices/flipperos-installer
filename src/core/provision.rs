@@ -831,6 +831,12 @@ impl Status {
                 ufs::boot_lu_name(self.plan.boot_lun_en)
             ));
         }
+        // A descriptor that already reads as the scheme leaves nothing above to
+        // explain the offer — the device just never took it up — so say what
+        // is wrong in so many words.
+        if out.len() == 2 {
+            out.extend(self.critical().map(|m| m.what.clone()));
+        }
         out
     }
 }
@@ -1048,6 +1054,36 @@ pub fn compare(
     out
 }
 
+/// The boot logical units the descriptor configures but the kernel shows no
+/// block device for, given `find(boot_lun_id)` — which looks one up beside the
+/// target disk, as [`storage::find_ufs_boot_lu`] does.
+///
+/// The Configuration Descriptor says what the device *will* be once it applies
+/// it; the logical units the kernel enumerated are what it *is*. The two part
+/// ways when a configuration was written but never taken up, and then the
+/// descriptor reads as the scheme while the install finds no boot LU to write.
+/// A rewrite fixes it — `apply` makes the device initialise and rescans the
+/// host — so it counts as a mismatch like any other.
+fn unseen_boot_lus(
+    current: &ConfigDescriptor,
+    find: impl Fn(u8) -> Option<String>,
+) -> Vec<Mismatch> {
+    current
+        .lus()
+        .iter()
+        .filter(|lu| lu.enabled() && lu.boot_lun_id != ufs::BOOT_LUN_NONE)
+        .filter(|lu| find(lu.boot_lun_id).is_none())
+        .map(|lu| Mismatch {
+            what: format!(
+                "{} is configured, but the kernel shows no block device for it",
+                boot_lun_name(lu.boot_lun_id)
+            ),
+            critical: true,
+            descriptor_write: true,
+        })
+        .collect()
+}
+
 fn diff<T: PartialEq + std::fmt::Display>(
     out: &mut Vec<Mismatch>,
     critical: bool,
@@ -1255,7 +1291,13 @@ pub fn probe(target: &Target, scheme: &Scheme, scheme_origin: &str) -> Result<St
 
     let mut plan = plan(scheme, &dev, &geo)?;
     plan.clear = clear;
-    let mismatches = compare(&plan, &current, boot_lun_en, &extra_enabled);
+    let mut mismatches = compare(&plan, &current, boot_lun_en, &extra_enabled);
+    // Only a device with a disk has logical units for the kernel to show.
+    if let Some(disk) = &target.disk {
+        mismatches.extend(unseen_boot_lus(&current, |id| {
+            storage::find_ufs_boot_lu(disk, id)
+        }));
+    }
 
     Ok(Status {
         target: target.clone(),
@@ -1740,6 +1782,37 @@ mod tests {
                 "LU {lu} does not exist yet: {critical:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_boot_lu_the_kernel_never_enumerated_needs_a_rewrite() {
+        // The descriptor reads as the scheme, but the device never took it up:
+        // the kernel shows LU 1 and nothing for LU 2.
+        let st = Status::foresee_for_test("/dev/sda", true);
+        let written = st.plan.descriptor.clone();
+        let only_a = |id| (id == ufs::BOOT_LUN_A).then(|| "/dev/sdb".to_string());
+        let unseen = unseen_boot_lus(&written, only_a);
+        assert_eq!(unseen.len(), 1, "{unseen:?}");
+        assert!(unseen[0].what.starts_with("boot LU B"), "{unseen:?}");
+        assert!(unseen[0].critical && unseen[0].descriptor_write);
+
+        // Both of them there: nothing to report.
+        assert!(unseen_boot_lus(&written, |_| Some("/dev/sdx".to_string())).is_empty());
+
+        // A descriptor with no boot LUs is compare's to report, not this.
+        let (_, _, factory) = parts(FORESEE64_DEVICE, FORESEE64_GEOMETRY, FORESEE64_CONFIG);
+        assert!(unseen_boot_lus(&factory, |_| None).is_empty());
+
+        // And the offer says why, since the layout it shows does not differ.
+        let mut st = st;
+        st.mismatches.extend(unseen);
+        assert!(!st.is_provisioned());
+        let lines = st.prompt_lines();
+        assert!(lines[0].contains("LOST"), "{lines:?}");
+        assert!(
+            lines.iter().any(|l| l.contains("no block device")),
+            "{lines:?}"
+        );
     }
 
     #[test]

@@ -1479,11 +1479,7 @@ fn ufs_boot_lu_plan(ctrl: &Controller, device: &StorageDevice) -> Option<BootLuP
         }
     };
 
-    // The spare side first, then the active one.
-    for id in [spare_boot_lu(active), active] {
-        if id == ufs::BOOT_LUN_NONE {
-            continue;
-        }
+    for id in boot_lu_candidates(active) {
         if let Some(node) = storage::find_ufs_boot_lu(&device.path, id) {
             if id == active {
                 ctrl.log(format!(
@@ -1496,6 +1492,17 @@ fn ufs_boot_lu_plan(ctrl: &Controller, device: &StorageDevice) -> Option<BootLuP
         }
     }
     None
+}
+
+/// The boot LUs to try writing, in order, given which one the boot ROM reads:
+/// the spare side first, then the active one. With booting disabled there is
+/// nothing to preserve and no active side, so either of the pair will do.
+fn boot_lu_candidates(active: u8) -> [u8; 2] {
+    if active == ufs::BOOT_LUN_NONE {
+        [ufs::BOOT_LUN_A, ufs::BOOT_LUN_B]
+    } else {
+        [spare_boot_lu(active), active]
+    }
 }
 
 /// The side of the boot pair to write, given which one the boot ROM reads. With
@@ -2246,6 +2253,26 @@ mod tests {
         // Nothing is live yet on a device with booting disabled, so either side
         // will do; A keeps a freshly provisioned device predictable.
         assert_eq!(spare_boot_lu(ufs::BOOT_LUN_NONE), ufs::BOOT_LUN_A);
+    }
+
+    #[test]
+    fn a_device_booting_nothing_may_take_either_boot_lu() {
+        // With booting disabled there is no live side, so a device whose LU A
+        // the kernel does not show must still get u-boot on LU B, rather than
+        // being refused as having no boot LU at all.
+        assert_eq!(
+            boot_lu_candidates(ufs::BOOT_LUN_NONE),
+            [ufs::BOOT_LUN_A, ufs::BOOT_LUN_B]
+        );
+        // Otherwise the spare side first, then the live one as a last resort.
+        assert_eq!(
+            boot_lu_candidates(ufs::BOOT_LUN_A),
+            [ufs::BOOT_LUN_B, ufs::BOOT_LUN_A]
+        );
+        assert_eq!(
+            boot_lu_candidates(ufs::BOOT_LUN_B),
+            [ufs::BOOT_LUN_A, ufs::BOOT_LUN_B]
+        );
     }
 
     /// A boot menu image of `size` bytes.

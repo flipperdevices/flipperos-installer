@@ -389,7 +389,10 @@ against the scheme in [config/flipperos-ufs.toml](config/flipperos-ufs.toml):
 
 If the layout differs in a way that matters — which units exist, their size,
 memory type or boot flag, whether the boot feature is on, or whether the boot ROM
-is pointed at a boot LU at all — both frontends raise a confirmation prompt. A
+is pointed at a boot LU at all — both frontends raise a confirmation prompt. So
+does a descriptor that matches the scheme while the kernel shows no block device
+for one of its boot LUs: the device was configured but never took the
+configuration up, and the rewrite (which makes it initialise) is what fixes that. A
 target the operator picks by hand is offered this as soon as it is picked. One
 the installer picked by itself at startup is only reported then — an operator
 about to insert an SD card should not have to answer for the soldered-on UFS —
