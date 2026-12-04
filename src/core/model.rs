@@ -843,6 +843,12 @@ pub struct AppState {
     /// The ways to an update source the installer can see: network links,
     /// the clock, removable media.
     pub connectivity: crate::core::connectivity::Connectivity,
+    /// How many times in a row the bundle index could not be read; reset once
+    /// it is.
+    pub index_failures: u32,
+    /// The operator chose to go on to the menus with no update source in
+    /// sight, which closes the status window for good.
+    pub source_gate_dismissed: bool,
 }
 
 impl AppState {
@@ -896,6 +902,38 @@ impl AppState {
             _ if self.can_install() => "ready",
             _ => "incomplete",
         }
+    }
+
+    /// Whether there is anything to install from: in the bundle flow, a build
+    /// listed by the update index or a bundle on removable media; in the
+    /// custom flow, a U-Boot build to pick.
+    pub fn has_source(&self) -> bool {
+        match self.selection.mode {
+            InstallMode::Bundle => {
+                self.bundle.is_some()
+                    || !self.catalog.local.items.is_empty()
+                    || self.catalog.builds.values().any(|l| !l.items.is_empty())
+            }
+            InstallMode::Custom => !self.uboot_builds.is_empty(),
+        }
+    }
+
+    /// Whether the frontends should show the status window: the installer
+    /// has looked for an update source and found none, and is waiting for a
+    /// cable or a drive.
+    ///
+    /// Not before the first look has come back empty — on a good network the
+    /// window would only flash up — but kept up through the retries after
+    /// that, so it does not blink each time one starts. It closes by itself
+    /// once a source turns up, gives way to an upload or an install, and
+    /// stays closed once the operator has skipped it.
+    pub fn awaiting_source(&self) -> bool {
+        let looked = match self.phase {
+            Phase::Ready => true,
+            Phase::Searching => self.index_failures > 0,
+            _ => false,
+        };
+        looked && !self.source_gate_dismissed && !self.has_source()
     }
 
     /// Whether the selected target is a UFS device that the last probe found

@@ -21,6 +21,8 @@ use slint::platform::software_renderer::{
 use slint::platform::{Platform, PlatformError, WindowAdapter};
 use slint::{ComponentHandle, ModelRc, PhysicalSize, SharedString, VecModel};
 
+use flipperos_installer::core::connectivity::{self, Connectivity, Link};
+use flipperos_installer::core::model::{AppState, LoadState};
 use flipperos_installer::gui::{MainWindow, MenuEntry};
 
 const W: usize = 256;
@@ -323,7 +325,47 @@ fn main() {
     ui.set_prompt_scroll(0);
     shoot(&window, "11-prompt-provision-blank");
 
+    // The status window waiting for an update source, worded by the core as the
+    // device would see it: first with no cable and no drive, then with the
+    // network up but the update server not answering yet.
+    let mut state = AppState {
+        connectivity: Connectivity {
+            links: vec![Link {
+                name: "eth0".into(),
+                carrier: false,
+                addr: None,
+            }],
+            usb_url: Some("http://192.168.241.1/".into()),
+            ..Connectivity::default()
+        },
+        ..AppState::default()
+    };
+    show_source_status(&ui, &state);
+    ui.set_source_scroll(0);
+    ui.set_screen(4);
+    shoot(&window, "12-source-gate");
+
+    state.connectivity.links[0].carrier = true;
+    state.connectivity.links[0].addr = Some([192, 168, 1, 23].into());
+    state.connectivity.default_route = true;
+    state.connectivity.clock_ok = true;
+    state.connectivity.retry_in = Some(20);
+    state.connectivity.media = vec!["/dev/sda".into()];
+    std::sync::Arc::make_mut(&mut state.catalog).channels.state =
+        LoadState::Failed("connection timed out".into());
+    std::sync::Arc::make_mut(&mut state.catalog).local.state = LoadState::Loaded;
+    show_source_status(&ui, &state);
+    shoot(&window, "12b-source-gate-retrying");
+
     println!("wrote PNGs to target/screenshots/");
+}
+
+fn show_source_status(ui: &MainWindow, state: &AppState) {
+    let status = connectivity::source_status(state);
+    ui.set_source_title(status.title.into());
+    ui.set_source_network(status.network.into());
+    ui.set_source_media(status.media.into());
+    ui.set_source_help(status.help.join("\n\n").into());
 }
 
 fn shoot(window: &Rc<MinimalSoftwareWindow>, name: &str) {

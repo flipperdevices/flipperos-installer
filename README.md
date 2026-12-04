@@ -188,6 +188,16 @@ sudo ./flipperos-installer --custom --server https://images.flipperos.example
     --cache-dir /tmp/flipperos-cache </dev/null
 ```
 
+Until it has something to install from, the installer shows a **status window**
+on both the device's screen and the serial console instead of the menus: how far
+the network has got (no cable, waiting for an address, setting the clock, the
+update server not answering yet), which USB drive or SD card is plugged in and
+what was found on it, and what to do — plug in an Ethernet cable, or copy a
+bundle `*.tar.zst` to the top folder of a drive (or an unpacked
+`flipper-one/<channel>/<build>/` folder with its `manifest.json`), or upload one
+over USB. It goes away by itself as soon as a bundle turns up, from either. Skip
+(EXIT on the device, Esc in the console) goes to the menus without one.
+
 By default the installer runs in **dry-run** mode: every destructive command is
 logged but not executed. Pass `--no-dry-run` to actually flash. `--help` lists
 every flag; the bundle-specific ones are described under

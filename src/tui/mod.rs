@@ -23,6 +23,7 @@ use cursive::view::ScrollStrategy;
 use cursive::views::{Button, Dialog, LinearLayout, OnEventView, Panel, SelectView, TextView};
 use cursive::Cursive;
 
+use crate::core::connectivity;
 use crate::core::menu::{self, DetailsTarget, Level, Marker, Nav};
 use crate::core::model::{AppState, Phase};
 use crate::core::Controller;
@@ -425,6 +426,66 @@ fn cancel_prompt(siv: &mut Cursive) {
     action(siv, |c| c.dismiss_prompt());
 }
 
+/// Name of the prompt's layer, so it is found by name rather than by being on
+/// top: the status window can be raised above it.
+const PROMPT_LAYER: &str = "prompt";
+/// Name of the status window's layer.
+const SOURCE_LAYER: &str = "source_gate";
+
+/// Show, refresh or hide the status window that waits for an update source.
+/// Like the prompt it follows the snapshot alone ([`AppState::awaiting_source`]),
+/// so skipping it on either frontend closes it on both.
+fn sync_source_gate(siv: &mut Cursive, state: &AppState) {
+    let pos = siv.screen_mut().find_layer_from_name(SOURCE_LAYER);
+    if !state.awaiting_source() {
+        if let Some(pos) = pos {
+            siv.screen_mut().remove_layer(pos);
+        }
+        return;
+    }
+    let status = connectivity::source_status(state);
+    let text = format!(
+        "Network: {}\nDrive  : {}\n\n{}",
+        status.network,
+        status.media,
+        status.help.join("\n\n")
+    );
+    if pos.is_some() {
+        siv.call_on_name("source_gate_text", |v: &mut TextView| v.set_content(text));
+        return;
+    }
+    // Only the topmost layer can be removed again, so an open details popup
+    // goes first, as for the prompt.
+    if siv
+        .user_data::<TuiData>()
+        .map(|d| d.detail.borrow().is_some())
+        .unwrap_or(false)
+    {
+        close_details(siv);
+    }
+    let skip = |s: &mut Cursive| action(s, |c| c.dismiss_source_gate());
+    let dialog = Dialog::around(
+        TextView::new(text)
+            .with_name("source_gate_text")
+            .scrollable()
+            .max_height(16)
+            .min_width(56),
+    )
+    .title(status.title)
+    .button("Skip", skip)
+    .button("Refresh", refresh);
+    siv.add_layer(
+        OnEventView::new(dialog)
+            .on_event(Key::Esc, skip)
+            .on_event(Key::Backspace, skip)
+            .with_name(SOURCE_LAYER),
+    );
+    // A question the core is waiting on stays in front.
+    if let Some(prompt) = siv.screen_mut().find_layer_from_name(PROMPT_LAYER) {
+        siv.screen_mut().move_to_front(prompt);
+    }
+}
+
 /// Show or hide the question the core raised, driven purely by the snapshot: the
 /// buttons only answer the controller, and the layer appears and disappears with
 /// [`AppState::prompt`]. That is what keeps the two frontends in step — answering
@@ -462,11 +523,14 @@ fn sync_prompt(siv: &mut Cursive, state: &AppState) {
             siv.add_layer(
                 OnEventView::new(dialog)
                     .on_event(Key::Backspace, cancel_prompt)
-                    .on_event(Key::Esc, cancel_prompt),
+                    .on_event(Key::Esc, cancel_prompt)
+                    .with_name(PROMPT_LAYER),
             );
         }
         None if open => {
-            siv.pop_layer();
+            if let Some(pos) = siv.screen_mut().find_layer_from_name(PROMPT_LAYER) {
+                siv.screen_mut().remove_layer(pos);
+            }
             if let Some(d) = siv.user_data::<TuiData>() {
                 *d.prompt_open.borrow_mut() = false;
             }
@@ -549,7 +613,9 @@ fn render(siv: &mut Cursive, state: &AppState) {
     rebuild_buttons(siv, state);
 
     // Before the install-view branch below returns early: a prompt can be raised
-    // at any phase, and it has to be answerable in all of them.
+    // at any phase, and it has to be answerable in all of them. The status
+    // window first, so the prompt is the one that ends up in front.
+    sync_source_gate(siv, state);
     sync_prompt(siv, state);
 
     let tail: Vec<String> = state.log.iter().rev().take(400).rev().cloned().collect();
@@ -727,8 +793,9 @@ fn render_status(state: &AppState) -> String {
             None => state.source_label(),
         },
     };
+    let network = connectivity::source_status(state).network;
     format!(
-        "Board   : {} ({})\nBoard id: {}\nPhase   : {}\n{bar}\n\nSource  : {source}\nTarget  : {target}\nU-Boot  : {uboot}\nBootmenu: {boot_menu}\nRecovery: {recovery}\nMCU     : {mcu}\nSnapshot: {build}\nProfiles: {}\nFetch   : {}\nReady   : {}",
+        "Board   : {} ({})\nBoard id: {}\nPhase   : {}\n{bar}\nNetwork : {network}\n\nSource  : {source}\nTarget  : {target}\nU-Boot  : {uboot}\nBootmenu: {boot_menu}\nRecovery: {recovery}\nMCU     : {mcu}\nSnapshot: {build}\nProfiles: {}\nFetch   : {}\nReady   : {}",
         state.board.model,
         state.board.soc,
         state.board.board_id,

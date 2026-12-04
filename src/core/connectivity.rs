@@ -17,6 +17,7 @@ use std::fs;
 use std::net::Ipv4Addr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::core::model::{AppState, LoadState};
 use crate::core::removable;
 
 /// One Ethernet interface.
@@ -52,6 +53,92 @@ impl Connectivity {
     /// address, and a route out.
     pub fn online(&self) -> bool {
         self.default_route && self.links.iter().any(|l| l.carrier && l.addr.is_some())
+    }
+}
+
+/// The status window's text, built here once so the frontends say the same.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceStatus {
+    pub title: String,
+    /// How far the network has got, e.g. `eth0: waiting for an address`.
+    pub network: String,
+    /// What is plugged in, e.g. `sda: no update bundles found`.
+    pub media: String,
+    /// What to do about it, one paragraph per entry.
+    pub help: Vec<String>,
+}
+
+/// What the status window says about `s`.
+pub fn source_status(s: &AppState) -> SourceStatus {
+    let mut help = vec![
+        "Plug in an Ethernet cable, or insert a USB drive or SD card holding an \
+         update bundle: a *.tar.zst bundle archive (such as \
+         flipperone-update-20260812-83ddb68-nightly-15.tar.zst) in the drive's top \
+         folder, or an unpacked flipper-one/<channel>/<build>/ folder containing \
+         manifest.json and all the update binaries it lists."
+            .to_string(),
+    ];
+    if let Some(url) = &s.connectivity.usb_url {
+        help.push(format!(
+            "Or connect the USB-C port to a computer and open {url} there to upload a bundle."
+        ));
+    }
+    if let LoadState::Failed(e) = &s.catalog.channels.state {
+        if s.connectivity.online() {
+            help.push(format!("The update server said: {e}"));
+        }
+    }
+    SourceStatus {
+        title: "Waiting for an update".to_string(),
+        network: network_status(s),
+        media: media_status(s),
+        help,
+    }
+}
+
+fn network_status(s: &AppState) -> String {
+    let c = &s.connectivity;
+    // The link that has got furthest speaks for all of them.
+    let best = c
+        .links
+        .iter()
+        .max_by_key(|l| (l.carrier && l.addr.is_some(), l.carrier));
+    let Some(link) = best else {
+        return "no Ethernet port".to_string();
+    };
+    let name = &link.name;
+    match link.addr {
+        _ if !link.carrier => "no cable plugged in".to_string(),
+        None => format!("{name}: waiting for an address"),
+        Some(addr) if !c.default_route => format!("{name} {addr}: no route out"),
+        Some(addr) if !c.clock_ok => format!("{name} {addr}: setting the clock"),
+        Some(addr) => match (&s.catalog.channels.state, c.retry_in) {
+            (LoadState::Loaded, _) => format!("{name} {addr}: connected"),
+            (LoadState::Failed(_), Some(secs)) => {
+                format!("update server unreachable, retrying in {secs} s")
+            }
+            (LoadState::Failed(_), None) => "update server unreachable".to_string(),
+            _ => "reading the update index\u{2026}".to_string(),
+        },
+    }
+}
+
+fn media_status(s: &AppState) -> String {
+    let c = &s.connectivity;
+    if c.media.is_empty() {
+        return "no USB drive or SD card".to_string();
+    }
+    let names: Vec<&str> = c
+        .media
+        .iter()
+        .map(|d| d.trim_start_matches("/dev/"))
+        .collect();
+    let names = names.join(", ");
+    let found = s.catalog.local.items.len();
+    match &s.catalog.local.state {
+        _ if found > 0 => format!("{names}: {found} bundle(s)"),
+        LoadState::Idle | LoadState::Loading => format!("{names}: looking for bundles\u{2026}"),
+        _ => format!("{names}: no update bundles found"),
     }
 }
 
@@ -204,6 +291,124 @@ usb0\t00F1A8C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0
         assert!(!c.online(), "cable in, no lease yet");
         c.links = vec![link(false, Some(Ipv4Addr::new(192, 168, 1, 23)))];
         assert!(!c.online(), "cable pulled, address left behind");
+    }
+
+    fn local_bundle() -> crate::core::model::BundleRef {
+        crate::core::model::BundleRef {
+            id: "/run/flipperos-media/sda1/x.tar.zst".into(),
+            channel: "local".into(),
+            dir: "x".into(),
+            location: crate::core::model::BundleLocation::Dir {
+                root: "/run/flipperos-media/sda1/".into(),
+            },
+            source: crate::core::model::Source::Removable {
+                device: "/dev/sda1".into(),
+                mountpoint: "/run/flipperos-media/sda1".into(),
+            },
+            archive: Some("/run/flipperos-media/sda1/x.tar.zst".into()),
+        }
+    }
+
+    #[test]
+    fn the_window_waits_for_a_source_and_no_longer() {
+        use crate::core::model::Phase;
+        let mut s = AppState {
+            phase: Phase::Searching,
+            ..AppState::default()
+        };
+        // The first look at the network is still out: nothing to say yet.
+        assert!(!s.awaiting_source());
+        // It came back empty: now there is.
+        s.index_failures = 1;
+        assert!(s.awaiting_source());
+        // And it stays up while the search ends with nothing.
+        s.phase = Phase::Ready;
+        assert!(s.awaiting_source());
+        // A drive with a bundle on it is a source: the window goes.
+        std::sync::Arc::make_mut(&mut s.catalog)
+            .local
+            .items
+            .push(local_bundle());
+        assert!(!s.awaiting_source());
+        std::sync::Arc::make_mut(&mut s.catalog).local.items.clear();
+        // An upload or an install takes the screen over.
+        s.phase = Phase::Receiving;
+        assert!(!s.awaiting_source());
+        s.phase = Phase::Ready;
+        // Skipping it closes it for good.
+        s.source_gate_dismissed = true;
+        assert!(!s.awaiting_source());
+    }
+
+    #[test]
+    fn the_window_says_how_far_the_network_has_got() {
+        let mut s = AppState::default();
+        let net = |s: &AppState| source_status(s).network;
+        assert_eq!(net(&s), "no Ethernet port");
+        let mut c = Connectivity {
+            links: vec![
+                Link {
+                    name: "eth0".into(),
+                    carrier: false,
+                    addr: None,
+                },
+                Link {
+                    name: "eth1".into(),
+                    carrier: false,
+                    addr: None,
+                },
+            ],
+            ..Connectivity::default()
+        };
+        s.connectivity = c.clone();
+        assert_eq!(net(&s), "no cable plugged in");
+        c.links[1].carrier = true;
+        s.connectivity = c.clone();
+        assert_eq!(net(&s), "eth1: waiting for an address");
+        c.links[1].addr = Some(Ipv4Addr::new(10, 0, 0, 7));
+        s.connectivity = c.clone();
+        assert_eq!(net(&s), "eth1 10.0.0.7: no route out");
+        c.default_route = true;
+        s.connectivity = c.clone();
+        assert_eq!(net(&s), "eth1 10.0.0.7: setting the clock");
+        c.clock_ok = true;
+        s.connectivity = c.clone();
+        assert_eq!(net(&s), "reading the update index\u{2026}");
+        std::sync::Arc::make_mut(&mut s.catalog).channels.state =
+            LoadState::Failed("timed out".into());
+        c.retry_in = Some(20);
+        s.connectivity = c.clone();
+        let status = source_status(&s);
+        assert_eq!(
+            status.network,
+            "update server unreachable, retrying in 20 s"
+        );
+        assert!(status.help.iter().any(|p| p.contains("timed out")));
+        std::sync::Arc::make_mut(&mut s.catalog).channels.state = LoadState::Loaded;
+        assert_eq!(net(&s), "eth1 10.0.0.7: connected");
+    }
+
+    #[test]
+    fn the_window_says_what_is_on_the_drive_and_where_bundles_go() {
+        let mut s = AppState::default();
+        let status = source_status(&s);
+        assert_eq!(status.media, "no USB drive or SD card");
+        assert!(status.help[0].contains("*.tar.zst"), "{:?}", status.help);
+        assert!(status.help[0].contains("flipper-one/<channel>/<build>/"));
+        assert!(status.help[0].contains("manifest.json"));
+        // The USB page is only offered once that link is up.
+        assert_eq!(status.help.len(), 1);
+        s.connectivity.usb_url = Some("http://192.168.241.1/".into());
+        assert!(source_status(&s).help[1].contains("http://192.168.241.1/"));
+
+        s.connectivity.media = vec!["/dev/sda".into()];
+        std::sync::Arc::make_mut(&mut s.catalog).local.state = LoadState::Loaded;
+        assert_eq!(source_status(&s).media, "sda: no update bundles found");
+        std::sync::Arc::make_mut(&mut s.catalog)
+            .local
+            .items
+            .push(local_bundle());
+        assert_eq!(source_status(&s).media, "sda: 1 bundle(s)");
     }
 
     #[test]

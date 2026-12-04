@@ -976,6 +976,7 @@ impl Controller {
             Err(e) => {
                 self.log(format!("reading the bundle index: {e}"));
                 self.update(|s| {
+                    s.index_failures += 1;
                     let cache = Arc::make_mut(&mut s.catalog);
                     cache.channels.state = LoadState::Failed(e.clone());
                     for listing in cache.builds.values_mut() {
@@ -1030,7 +1031,14 @@ impl Controller {
                 items: names,
                 state: LoadState::Loaded,
             };
+            s.index_failures = 0;
         });
+    }
+
+    /// Close the status window that waits for an update source, and go on to
+    /// the menus without one. Once is enough: it stays closed.
+    pub fn dismiss_source_gate(&self) {
+        self.update(|s| s.source_gate_dismissed = true);
     }
 
     /// Scan removable media and the `--bundle` paths for local bundles.

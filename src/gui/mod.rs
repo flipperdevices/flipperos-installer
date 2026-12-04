@@ -21,8 +21,9 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 
+use crate::core::connectivity;
 use crate::core::menu::{self, DetailsTarget, Level, LevelKind, Nav};
-use crate::core::model::{AppState, Phase};
+use crate::core::model::{AppState, InstallMode, Phase};
 use crate::core::Controller;
 
 mod panel;
@@ -236,6 +237,12 @@ pub fn build(ctrl: Arc<Controller>) -> Result<Gui, slint::PlatformError> {
         win.on_dismiss_prompt(move || ctrl.dismiss_prompt());
     }
     {
+        // Like the prompt, the status window is the core's: skipping it only
+        // tells the controller, and the snapshot that follows takes it down.
+        let ctrl = Arc::clone(&ctrl);
+        win.on_skip_source_gate(move || ctrl.dismiss_source_gate());
+    }
+    {
         let cache = Arc::clone(&cache);
         let nav = Arc::clone(&nav);
         let detail_target = Arc::clone(&detail_target);
@@ -368,9 +375,42 @@ fn apply_snapshot(
     apply(win, snapshot);
     apply_nav(win, snapshot, &nav_copy);
     apply_details(win, snapshot, &detail_target.lock().unwrap());
-    // Last, so it owns `screen`: a prompt outranks whatever level `apply_nav`
-    // just decided to show.
+    // These two own `screen` while they are up, so they come last, the prompt
+    // last of all: a question outranks the status window, which outranks
+    // whatever level `apply_nav` just decided to show.
+    apply_source_gate(win, snapshot, &nav_copy);
     apply_prompt(win, snapshot, &nav_copy);
+}
+
+/// Raise, refresh or drop the status window (screen 4) that waits for an
+/// update source. Like the prompt it lives in the shared state, so this is the
+/// only place that puts the GUI on that screen or takes it off.
+fn apply_source_gate(win: &MainWindow, state: &AppState, nav: &Nav) {
+    if !state.awaiting_source() {
+        if win.get_screen() == SOURCE_SCREEN {
+            win.set_screen(menu_screen(nav));
+        }
+        return;
+    }
+    let status = connectivity::source_status(state);
+    win.set_source_title(status.title.into());
+    win.set_source_network(status.network.into());
+    win.set_source_media(status.media.into());
+    win.set_source_help(status.help.join("\n\n").into());
+    // A prompt keeps the screen; this one shows once it is answered.
+    if win.get_screen() != SOURCE_SCREEN && win.get_screen() != PROMPT_SCREEN {
+        win.set_source_scroll(0);
+        win.set_screen(SOURCE_SCREEN);
+    }
+}
+
+/// The screen the menus are on: the summary, or the level popup over it.
+fn menu_screen(nav: &Nav) -> i32 {
+    if nav.depth() > 0 {
+        1
+    } else {
+        0
+    }
 }
 
 /// Best-effort check for whether there is a display to draw on.
@@ -410,9 +450,14 @@ fn apply_details(win: &MainWindow, state: &AppState, target: &Option<DetailsTarg
 fn apply_prompt(win: &MainWindow, state: &AppState, nav: &Nav) {
     let Some(prompt) = &state.prompt else {
         // Back to whatever was on screen before, unless a level popup or the
-        // summary is already showing.
+        // summary is already showing: the status window if it is still
+        // waiting, else the menus.
         if win.get_screen() == PROMPT_SCREEN {
-            win.set_screen(if nav.depth() > 0 { 1 } else { 0 });
+            win.set_screen(if state.awaiting_source() {
+                SOURCE_SCREEN
+            } else {
+                menu_screen(nav)
+            });
         }
         return;
     };
@@ -429,6 +474,8 @@ fn apply_prompt(win: &MainWindow, state: &AppState, nav: &Nav) {
 /// `screen` value of the confirmation prompt; see the property's comment in
 /// `ui/main.slint`.
 const PROMPT_SCREEN: i32 = 3;
+/// `screen` value of the status window waiting for an update source.
+const SOURCE_SCREEN: i32 = 4;
 
 /// Push the menu rows and the navigation position into the Slint properties.
 ///
@@ -452,8 +499,9 @@ fn apply_nav(win: &MainWindow, state: &AppState, nav: &Nav) {
     win.set_cursor(cursor.max(0));
     win.set_level_can_details(level.details_at(cursor.max(0) as usize).is_some());
 
-    // A pending prompt owns the screen; `apply_prompt` restores it afterwards.
-    if win.get_screen() == PROMPT_SCREEN {
+    // A pending prompt or the status window owns the screen; `apply_prompt`
+    // and `apply_source_gate` restore it afterwards.
+    if win.get_screen() == PROMPT_SCREEN || win.get_screen() == SOURCE_SCREEN {
         return;
     }
     if nav.depth() == 0 {
@@ -494,17 +542,30 @@ fn apply(win: &MainWindow, state: &AppState) {
     // Hide Refresh while discovery / install is in flight.
     win.set_busy(state.phase.is_busy());
     win.set_status_text(state.log.last().cloned().unwrap_or_default().into());
-    let info = match state.phase {
-        Phase::Discovering => "discovering…".to_string(),
-        _ => format!(
-            "{} target(s), {} build(s) found",
-            state.devices.len(),
+    // What the current flow has to choose from: bundles for a bundle install,
+    // the image server's builds for a custom one.
+    let builds = match state.selection.mode {
+        InstallMode::Bundle => {
+            state
+                .catalog
+                .builds
+                .values()
+                .map(|l| l.items.len())
+                .sum::<usize>()
+                + state.catalog.local.items.len()
+        }
+        InstallMode::Custom => {
             state.uboot_builds.len()
                 + state.boot_menu_builds.len()
                 + state.recovery_builds.len()
                 + state.mcu_builds.len()
                 + state.snapshot_builds.len()
-        ),
+        }
+    };
+    let info = match state.phase {
+        Phase::Discovering => "discovering…".to_string(),
+        Phase::Searching => "looking for bundles…".to_string(),
+        _ => format!("{} target(s), {builds} build(s) found", state.devices.len()),
     };
     win.set_info_text(info.into());
 
