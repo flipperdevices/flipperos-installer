@@ -402,10 +402,12 @@ fn main() {
     // network up but the update server not answering yet.
     let mut state = AppState {
         connectivity: Connectivity {
+            checked: true,
             links: vec![Link {
                 name: "eth0".into(),
                 carrier: false,
                 addr: None,
+                connecting: false,
             }],
             usb_url: Some("http://192.168.241.1/".into()),
             ..Connectivity::default()

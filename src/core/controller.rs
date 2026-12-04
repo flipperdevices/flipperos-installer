@@ -481,9 +481,15 @@ impl Controller {
     /// Move on from discovery to [`Phase::Searching`]: everything an upload
     /// is checked against is known now, and the search for bundles that
     /// follows is for the menus.
+    ///
+    /// Also entered from [`Phase::Ready`] by any later search that starts with
+    /// nothing to install from — a retry once the network is up, a drive just
+    /// plugged in — so that the status window stays up until that search has
+    /// selected a bundle, rather than closing on a listing whose bundle is
+    /// still being resolved.
     fn begin_search(&self) {
         self.update(|s| {
-            if s.phase == Phase::Discovering {
+            if s.phase == Phase::Discovering || (s.phase == Phase::Ready && !s.has_source()) {
                 self.searching.store(true, Ordering::Relaxed);
                 s.phase = Phase::Searching;
             }
@@ -548,6 +554,7 @@ impl Controller {
     }
 
     fn rescan_sources(self: &Arc<Self>) {
+        self.begin_search();
         self.clear_inflight();
 
         if self.config.automount {
@@ -619,9 +626,21 @@ impl Controller {
         let mut media = removable::present();
         let mut backoff = FIRST_RETRY;
         let mut next_try: Option<Instant> = None;
+        // Since when each link has been seen without a carrier.
+        let mut no_carrier_since: HashMap<String, Instant> = HashMap::new();
         while !self.reboot_requested() {
             let excluded = self.excluded_links.lock().unwrap().clone();
             let mut now = connectivity::poll(&excluded);
+            for link in &mut now.links {
+                if link.carrier {
+                    no_carrier_since.remove(&link.name);
+                } else {
+                    let since = *no_carrier_since
+                        .entry(link.name.clone())
+                        .or_insert_with(Instant::now);
+                    link.connecting = since.elapsed() < connectivity::NEGOTIATION_GRACE;
+                }
+            }
             // Nothing that reads from a source may run under an install, which
             // has unmounted the media and fixed its selection.
             let quiet = !matches!(
@@ -636,8 +655,7 @@ impl Controller {
             now.retry_in = next_try.map(|t| t.saturating_duration_since(Instant::now()).as_secs());
             self.update_connectivity(now);
 
-            if media_changed && quiet {
-                self.media_changed(&media, &new_media);
+            if media_changed && quiet && self.media_changed(&media, &new_media) {
                 media = new_media;
             }
 
@@ -681,7 +699,14 @@ impl Controller {
 
     /// React to removable disks coming and going: drop our mounts of the ones
     /// gone, mount the new ones, and list the bundles there are now.
-    fn media_changed(&self, before: &[String], after: &[String]) {
+    ///
+    /// A search like a refresh, so it takes the same guard: returns false,
+    /// having done nothing, while a refresh runs, to be tried again.
+    fn media_changed(&self, before: &[String], after: &[String]) -> bool {
+        if self.refreshing.swap(true, Ordering::SeqCst) {
+            return false;
+        }
+        self.begin_search();
         for gone in before.iter().filter(|d| !after.contains(d)) {
             self.log(format!("removable media: {gone} removed"));
             removable::unmount_ours(Some(gone));
@@ -696,6 +721,9 @@ impl Controller {
         }
         self.load_local();
         self.auto_select_bundle();
+        self.end_search();
+        self.refreshing.store(false, Ordering::SeqCst);
+        true
     }
 
     /// Query the image server and any removable-media mirror for U-Boot and
@@ -985,7 +1013,6 @@ impl Controller {
             Err(e) => {
                 self.log(format!("reading the bundle index: {e}"));
                 self.update(|s| {
-                    s.index_failures += 1;
                     let cache = Arc::make_mut(&mut s.catalog);
                     cache.channels.state = LoadState::Failed(e.clone());
                     for listing in cache.builds.values_mut() {
@@ -1040,7 +1067,6 @@ impl Controller {
                 items: names,
                 state: LoadState::Loaded,
             };
-            s.index_failures = 0;
         });
     }
 
