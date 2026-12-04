@@ -802,6 +802,7 @@ export component MainWindow inherits Window {
                     vertical-stretch: 1;
                     text: root.source-help;
                     scroll: root.source-scroll;
+                    scrollbar: true;
                     init => { root.source-max-scroll = self.max-scroll; }
                     changed max-scroll => { root.source-max-scroll = self.max-scroll; }
                 }

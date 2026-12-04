@@ -70,18 +70,14 @@ pub struct SourceStatus {
 
 /// What the status window says about `s`.
 pub fn source_status(s: &AppState) -> SourceStatus {
-    let mut help = vec![
-        "Plug in an Ethernet cable, or insert a USB drive or SD card holding an \
-         update bundle: a *.tar.zst bundle archive (such as \
-         flipperone-update-20260812-83ddb68-nightly-15.tar.zst) in the drive's top \
-         folder, or an unpacked flipper-one/<channel>/<build>/ folder containing \
-         manifest.json and all the update binaries it lists."
-            .to_string(),
-    ];
+    // One line each on the device's panel, which shows six at a time: the
+    // drive's two layouts as a list, the USB page after them.
+    let mut help = vec!["Plug in Ethernet, or a USB drive or SD card with:\n\
+         - an update bundle (*.tar.zst) in its top folder, or\n\
+         - flipper-one/<channel>/<build>/ with manifest.json"
+        .to_string()];
     if let Some(url) = &s.connectivity.usb_url {
-        help.push(format!(
-            "Or connect the USB-C port to a computer and open {url} there to upload a bundle."
-        ));
+        help.push(format!("Or upload one over USB-C: {url}"));
     }
     if let LoadState::Failed(e) = &s.catalog.channels.state {
         if s.connectivity.online() {
