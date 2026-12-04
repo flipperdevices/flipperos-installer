@@ -173,6 +173,7 @@ pub fn build(ctrl: Arc<Controller>) -> Result<Gui, slint::PlatformError> {
     }
     {
         // The level's own way on to the summary (the custom flow's Done).
+        let ctrl = Arc::clone(&ctrl);
         let cache = Arc::clone(&cache);
         let nav = Arc::clone(&nav);
         let weak = win.as_weak();
@@ -180,7 +181,7 @@ pub fn build(ctrl: Arc<Controller>) -> Result<Gui, slint::PlatformError> {
             let state = cache.lock().unwrap().clone();
             let mut nav_now = nav.lock().unwrap();
             let level = menu::level(&nav_now, &state);
-            nav_now.apply(menu::proceed(&level));
+            nav_now.apply(menu::proceed(&ctrl, &level));
             let nav_copy = nav_now.clone();
             drop(nav_now);
             if let Some(win) = weak.upgrade() {
@@ -517,7 +518,14 @@ fn apply_nav(win: &MainWindow, state: &AppState, nav: &Nav) {
     win.set_level_title(level.title.clone().into());
     win.set_level_multi(level.kind == LevelKind::MultiPick);
     win.set_level_can_refresh(level.can_refresh);
-    win.set_level_proceed(level.proceed.clone().unwrap_or_default().into());
+    win.set_level_proceed(
+        level
+            .proceed
+            .as_ref()
+            .map(|p| p.caption.clone())
+            .unwrap_or_default()
+            .into(),
+    );
 
     // Keep the cursor inside a level whose contents just changed — a level that
     // was showing a single "(loading…)" row may now have a hundred entries, or

@@ -69,6 +69,8 @@ pub enum Action {
     },
     ToggleAllProfiles(bool),
     StartInstall,
+    /// Install from the custom flow's builds as they stand, picked or not.
+    UseCustomBuilds,
     /// Offer to rewrite a UFS target's logical units to the Flipper scheme.
     ReprovisionUfs(provision::Target),
     /// Placeholder rows: `(loading…)`, `(none found)`, `(failed: …)`.
@@ -255,10 +257,18 @@ pub struct Level {
     /// Row to put the cursor on when the level first materialises.
     pub preferred_cursor: Option<usize>,
     pub can_refresh: bool,
-    /// Caption of the level's way back to the summary, for a level whose rows
-    /// each open a choice of their own and so never close it: the operator
-    /// says when they are done. See [`proceed`].
-    pub proceed: Option<String>,
+    /// The level's way back to the summary, for a level whose rows each open a
+    /// choice of their own and so never close it: the operator says when they
+    /// are done. See [`proceed`].
+    pub proceed: Option<Proceed>,
+}
+
+/// A level's own action, on a soft button rather than a row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Proceed {
+    pub caption: String,
+    /// What pressing it does, as if it were a row's.
+    pub action: Action,
 }
 
 impl Level {
@@ -638,8 +648,12 @@ fn custom(state: &AppState) -> Level {
     level.load = Some(LoadRequest::Catalog);
     level.can_refresh = true;
     // Picking a component's build comes back here, with the others still to
-    // check, so this is where the operator says the set is complete.
-    level.proceed = Some("Done".to_string());
+    // check, so this is where the operator says the set is complete — the set
+    // shown, whether or not a single build of it was picked by hand.
+    level.proceed = Some(Proceed {
+        caption: "Done".to_string(),
+        action: Action::UseCustomBuilds,
+    });
     level
 }
 
@@ -967,7 +981,19 @@ pub fn activate(ctrl: &Arc<Controller>, level: &Level, index: usize) -> Move {
     let Some(item) = level.items.get(index) else {
         return Move::Stay;
     };
-    match &item.action {
+    perform(ctrl, &item.action)
+}
+
+/// Perform the level's own [`Level::proceed`] action, from its soft button.
+pub fn proceed(ctrl: &Arc<Controller>, level: &Level) -> Move {
+    match &level.proceed {
+        Some(p) => perform(ctrl, &p.action),
+        None => Move::Stay,
+    }
+}
+
+fn perform(ctrl: &Arc<Controller>, action: &Action) -> Move {
+    match action {
         Action::Inert => Move::Stay,
         Action::Open(key) => Move::Push(key.clone()),
         Action::PickDevice(path) => {
@@ -1016,22 +1042,18 @@ pub fn activate(ctrl: &Arc<Controller>, level: &Level, index: usize) -> Move {
             ctrl.start_install();
             Move::ToRoot
         }
+        Action::UseCustomBuilds => {
+            ctrl.use_custom_builds();
+            // Back to the summary, where Install is, rather than one Back at a
+            // time through the levels that led here.
+            Move::ToRoot
+        }
         Action::ReprovisionUfs(target) => {
             // Raises the confirmation prompt rather than doing anything: the
             // operator has to agree to what happens to the device.
             ctrl.request_reprovision(target.clone());
             Move::Stay
         }
-    }
-}
-
-/// The level's [`Level::proceed`] action: back to the summary, where Install
-/// is, rather than one Back at a time through the levels that led here.
-pub fn proceed(level: &Level) -> Move {
-    if level.proceed.is_some() {
-        Move::ToRoot
-    } else {
-        Move::Stay
     }
 }
 
@@ -1245,20 +1267,27 @@ mod tests {
         // deep; Done is the way on to Install, without a row of its own.
         let s = state();
         let custom = build(&MenuKey::Custom, &s);
-        assert_eq!(custom.proceed.as_deref(), Some("Done"));
-        assert_eq!(proceed(&custom), Move::ToRoot);
+        assert_eq!(
+            custom.proceed.as_ref().map(|p| p.caption.as_str()),
+            Some("Done")
+        );
         assert_eq!(custom.items.len(), 5, "no extra row");
 
+        // Done takes the builds shown, even with none of them picked by hand:
+        // the bundle selected before is not what the operator just accepted.
+        let ctrl = crate::core::Controller::new(crate::core::Config::default());
+        assert_eq!(ctrl.snapshot().selection.mode, InstallMode::Bundle);
         let mut nav = Nav::new();
         nav.push(MenuKey::Source);
         nav.push(MenuKey::Custom);
-        nav.apply(proceed(&custom));
+        nav.apply(proceed(&ctrl, &custom));
         assert_eq!(nav.depth(), 0, "back on the summary");
+        assert_eq!(ctrl.snapshot().selection.mode, InstallMode::Custom);
 
         // A level whose picks close it by themselves has no such thing.
         let uboot = build(&MenuKey::Uboot, &s);
         assert!(uboot.proceed.is_none());
-        assert_eq!(proceed(&uboot), Move::Stay);
+        assert_eq!(proceed(&ctrl, &uboot), Move::Stay);
     }
 
     #[test]

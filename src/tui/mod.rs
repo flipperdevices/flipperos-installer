@@ -288,7 +288,9 @@ fn proceed_level(siv: &mut Cursive) {
     if nav(siv).depth() == 0 {
         return;
     }
-    let mv = menu::proceed(&current_level(siv));
+    let level = current_level(siv);
+    let mut mv = menu::Move::Stay;
+    action(siv, |c| mv = menu::proceed(c, &level));
     if mv == menu::Move::Stay {
         return;
     }
@@ -730,7 +732,7 @@ fn rebuild_buttons(siv: &mut Cursive, state: &AppState) {
         (
             level.details_at(nav(siv).cursor()).is_some(),
             level.can_refresh,
-            level.proceed.clone(),
+            level.proceed.as_ref().map(|p| p.caption.clone()),
         )
     } else {
         (false, true, None)

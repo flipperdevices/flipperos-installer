@@ -1608,6 +1608,21 @@ impl Controller {
         self.probe_ufs(&target.rediscovered(), Offer::ReportOnly);
     }
 
+    /// Install from the custom flow's builds as they stand: those picked by
+    /// hand, and for the rest the ones the catalog defaulted to. This is what
+    /// leaving the component list with Done means — the operator has seen the
+    /// set — so it switches out of bundle mode even when nothing was picked.
+    /// A build whose profiles are not read yet gets them all selected once they
+    /// are.
+    pub fn use_custom_builds(&self) {
+        self.update(|s| {
+            if s.selection.mode != InstallMode::Custom {
+                s.selection.mode = InstallMode::Custom;
+                s.select_all_profiles();
+            }
+        });
+    }
+
     /// Pick a U-Boot build by hand, which is only meaningful for the custom flow,
     /// so it switches out of bundle mode. Its manifest is read in the background
     /// for the image's size and digest.
