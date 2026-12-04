@@ -97,6 +97,7 @@ pub fn run(ctrl: Arc<Controller>) {
         }
     });
     siv.add_global_callback(Event::AltChar('r'), refresh);
+    siv.add_global_callback(Event::AltChar('o'), proceed_level);
     siv.add_global_callback(Event::AltChar('d'), open_details);
     siv.add_global_callback(Event::AltChar('q'), Cursive::quit);
     // Alt+R is Refresh, so Reboot takes B — which is also the GUI's RUN key.
@@ -279,6 +280,22 @@ fn leave_level(siv: &mut Cursive) {
     let _ = siv.focus_name("overview");
     let state = snapshot(siv);
     render(siv, &state);
+}
+
+/// The open level's own way on to the overview (the custom flow's Done). A
+/// no-op where there is none.
+fn proceed_level(siv: &mut Cursive) {
+    if nav(siv).depth() == 0 {
+        return;
+    }
+    let mv = menu::proceed(&current_level(siv));
+    if mv == menu::Move::Stay {
+        return;
+    }
+    let mut nav = nav(siv);
+    nav.apply(mv);
+    set_nav(siv, nav);
+    leave_level(siv);
 }
 
 /// Back out one level. A no-op on the overview.
@@ -706,18 +723,25 @@ fn rebuild_buttons(siv: &mut Cursive, state: &AppState) {
     let can_install = state.can_install();
     let can_reboot = state.can_reboot();
     let busy = state.phase.is_busy();
-    // Details and Refresh are per-level, and Details is per-row.
-    let (has_details, can_refresh) = if nav(siv).depth() > 0 {
+    // Details, Refresh and the level's own way on are per-level, and Details
+    // is per-row.
+    let (has_details, can_refresh, proceed) = if nav(siv).depth() > 0 {
         let level = current_level(siv);
         (
             level.details_at(nav(siv).cursor()).is_some(),
             level.can_refresh,
+            level.proceed.clone(),
         )
     } else {
-        (false, true)
+        (false, true, None)
     };
     siv.call_on_name("buttons", move |ll: &mut LinearLayout| {
         clear_layout(ll);
+        // First: on a level that has it, it is the way on.
+        if let Some(caption) = &proceed {
+            ll.add_child(Button::new_raw(mnemonic(caption, 'O'), proceed_level));
+            ll.add_child(TextView::new("  "));
+        }
         if can_install {
             ll.add_child(Button::new_raw(mnemonic("Install", 'I'), |s| {
                 action(s, |c| c.start_install())

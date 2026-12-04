@@ -255,6 +255,10 @@ pub struct Level {
     /// Row to put the cursor on when the level first materialises.
     pub preferred_cursor: Option<usize>,
     pub can_refresh: bool,
+    /// Caption of the level's way back to the summary, for a level whose rows
+    /// each open a choice of their own and so never close it: the operator
+    /// says when they are done. See [`proceed`].
+    pub proceed: Option<String>,
 }
 
 impl Level {
@@ -412,6 +416,7 @@ fn level_of(key: MenuKey, title: &str, kind: LevelKind, items: Vec<MenuItem>) ->
         load: None,
         preferred_cursor,
         can_refresh: false,
+        proceed: None,
     }
 }
 
@@ -632,6 +637,9 @@ fn custom(state: &AppState) -> Level {
     // Its build lists are only read once the flow is opened.
     level.load = Some(LoadRequest::Catalog);
     level.can_refresh = true;
+    // Picking a component's build comes back here, with the others still to
+    // check, so this is where the operator says the set is complete.
+    level.proceed = Some("Done".to_string());
     level
 }
 
@@ -1017,6 +1025,16 @@ pub fn activate(ctrl: &Arc<Controller>, level: &Level, index: usize) -> Move {
     }
 }
 
+/// The level's [`Level::proceed`] action: back to the summary, where Install
+/// is, rather than one Back at a time through the levels that led here.
+pub fn proceed(level: &Level) -> Move {
+    if level.proceed.is_some() {
+        Move::ToRoot
+    } else {
+        Move::Stay
+    }
+}
+
 /// Start whatever fetch a freshly opened level needs.
 pub fn on_open(ctrl: &Arc<Controller>, level: &Level) {
     if let Some(req) = &level.load {
@@ -1219,6 +1237,28 @@ mod tests {
         assert_eq!(rows(&s), ["(failed: unreachable)"]);
         s.custom_catalog = LoadState::Loaded;
         assert_eq!(rows(&s), ["(none found)"]);
+    }
+
+    #[test]
+    fn the_custom_components_are_left_with_done_not_back() {
+        // Each pick there comes back to the component list, which is two levels
+        // deep; Done is the way on to Install, without a row of its own.
+        let s = state();
+        let custom = build(&MenuKey::Custom, &s);
+        assert_eq!(custom.proceed.as_deref(), Some("Done"));
+        assert_eq!(proceed(&custom), Move::ToRoot);
+        assert_eq!(custom.items.len(), 5, "no extra row");
+
+        let mut nav = Nav::new();
+        nav.push(MenuKey::Source);
+        nav.push(MenuKey::Custom);
+        nav.apply(proceed(&custom));
+        assert_eq!(nav.depth(), 0, "back on the summary");
+
+        // A level whose picks close it by themselves has no such thing.
+        let uboot = build(&MenuKey::Uboot, &s);
+        assert!(uboot.proceed.is_none());
+        assert_eq!(proceed(&uboot), Move::Stay);
     }
 
     #[test]

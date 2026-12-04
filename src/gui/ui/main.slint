@@ -104,6 +104,10 @@ export component MainWindow inherits Window {
     // can be re-fetched. Both replace what used to be hardcoded section checks.
     in property <bool> level-can-details;
     in property <bool> level-can-refresh;
+    // Caption of the open level's way on to the summary (the custom flow's
+    // "Done"), or empty. When set it takes the RUN slot, and ENTER alone opens
+    // the highlighted row.
+    in property <string> level-proceed;
 
     // Details popup (screen 2): sourcestamps for the highlighted build, as one
     // string that the popup wraps to its own width.
@@ -134,6 +138,8 @@ export component MainWindow inherits Window {
     // Leave the open level. Rust pops one frame, restores that level's cursor,
     // and sets `screen` back to 0 once the stack is empty.
     callback back();
+    // The open level's `level-proceed` action: straight back to the summary.
+    callback proceed();
     callback start-install();
     // Close the installer and reboot the board (the RUN soft button once an
     // install has finished). Rust tears both frontends down first, so the serial
@@ -317,6 +323,7 @@ export component MainWindow inherits Window {
                     if (root.can-reboot) { root.reboot(); }
                     else { root.start-install(); }
                 }
+                else if (root.level-proceed != "") { root.proceed(); }
                 else { root.activate(root.cursor); }
                 return accept;
             }
@@ -533,7 +540,8 @@ export component MainWindow inherits Window {
 
             // Soft-button bar (kept for discoverability), over the wash.
             // Back = Escape (0), Details = View (1), Refresh = Edit (3),
-            // Select/Toggle = Run (4).
+            // Select/Toggle = Run (4) — or the level's own way on to the
+            // summary, such as Done, where it has one.
             Rectangle {
                 x: 0px;
                 y: parent.height - 14px;
@@ -548,7 +556,8 @@ export component MainWindow inherits Window {
                 }
                 SoftButton {
                     x: root.sb-x(4); width: root.sb-w;
-                    caption: root.level-multi ? "Toggle" : "Select";
+                    caption: root.level-proceed != "" ? root.level-proceed
+                        : (root.level-multi ? "Toggle" : "Select");
                     primary: true;
                 }
             }

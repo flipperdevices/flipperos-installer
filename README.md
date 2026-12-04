@@ -379,7 +379,9 @@ The *custom development build* flow reads the image server's two-level catalog
 
 Every list is presented **newest first**, and the operator picks one build from
 each — any combination, which is what makes this the *custom* flow rather than the
-default one. Only the newest 8 builds of each are listed (`--custom-builds N` for
+default one. Picking a build returns to the list of components, and **Done** (the
+RUN button on the device, `<Done>`/Alt+O in the console) goes on to the summary
+and Install. Only the newest 8 builds of each are listed (`--custom-builds N` for
 more): each one on screen costs a manifest fetch, which adds up on a slow uplink.
 A bundle install needs none of this, so the catalog is not read at all until the
 custom flow is opened (or the installer is started on it with `--custom`).

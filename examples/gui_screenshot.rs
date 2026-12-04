@@ -240,6 +240,47 @@ fn main() {
     ui.set_cursor(0);
     shoot(&window, "08-level-fetch");
 
+    // The custom flow's component list: each row opens a choice of its own,
+    // so the RUN slot is Done, the way on to Install.
+    ui.set_level_title("Custom development build".into());
+    ui.set_level_can_refresh(true);
+    ui.set_level_proceed("Done".into());
+    let custom: [Row; 5] = [
+        ("U-Boot build", "u 2a5c1f0", 0, 0, true, false, false),
+        (
+            "Boot menu build",
+            "bootmenu d31d718",
+            0,
+            0,
+            true,
+            false,
+            false,
+        ),
+        (
+            "Recovery build",
+            "recovery 610760a",
+            0,
+            0,
+            true,
+            false,
+            false,
+        ),
+        ("Snapshot build", "#692", 0, 0, true, false, false),
+        (
+            "MCU firmware build",
+            "mcu 504fac3",
+            0,
+            0,
+            true,
+            false,
+            false,
+        ),
+    ];
+    ui.set_level_items(rows(&custom));
+    ui.set_cursor(0);
+    shoot(&window, "08b-level-custom-done");
+    ui.set_level_proceed("".into());
+
     // Details popup (screen 2): sourcestamps for a bundle.
     ui.set_details_title("Bundle details".into());
     let raw = "Build #692 (rootfs)\n  2026-07-16 09:42\n  https://linux-images.flipp.dev/#/builders/11/builds/692\n\nlinux-mainline\n  branch: flipper-devel\n  rev: 895107b0c84dd4f9af8791f15d66447fbe48743e\n  https://github.com/flipperdevices/flipper-linux-kernel.git\n\nbuildscripts\n  branch: dev\n  rev: ae979d1abf2a8f833e303185e28eb177e7008a0b";
