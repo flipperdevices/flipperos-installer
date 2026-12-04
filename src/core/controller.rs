@@ -564,8 +564,13 @@ impl Controller {
             }
         }
 
-        self.load_index();
+        // The drives first: they answer at once, whatever the network does.
         self.load_local();
+        if self.reachable(&self.config.bundle_index_url) {
+            self.load_index();
+        } else {
+            self.log("no network yet; the update index is read once there is");
+        }
         // The custom flow's catalog is a dozen requests or more, none of which
         // a bundle install needs, so it waits until that flow is wanted: started
         // on, or opened at least once (after which a Refresh re-reads it too).
@@ -573,12 +578,25 @@ impl Controller {
             let s = self.state.lock().unwrap();
             s.selection.mode == InstallMode::Custom || s.custom_catalog != LoadState::Idle
         };
-        if custom_wanted {
+        if custom_wanted && self.reachable(&self.config.server_url) {
             self.refresh_catalog();
         }
 
         self.auto_select_bundle();
         self.end_search();
+    }
+
+    /// Whether a fetch from `location` can get anywhere now. A path on this
+    /// machine always can. A URL needs a network that is up: before there is
+    /// one, the name lookup has no resolver configured, and the shipped (musl)
+    /// build was seen to sit out a 5 s timeout on it — holding up the
+    /// first search, and everything on screen that waits for it.
+    fn reachable(&self, location: &str) -> bool {
+        if !location.starts_with("http://") && !location.starts_with("https://") {
+            return true;
+        }
+        let excluded = self.excluded_links.lock().unwrap().clone();
+        connectivity::poll(&excluded).online()
     }
 
     /// Resolve a bundle while the operator has picked none, so a plain run has
@@ -616,11 +634,14 @@ impl Controller {
     /// The network comes up in the background, a while after boot or whenever
     /// a cable is plugged in, and the clock is set from NTP only once it has.
     /// So while the update index has not been read, every time the network
-    /// looks usable it is tried again: at once, then after 5 s, doubling up to
-    /// a minute. A drive plugged in or pulled out is rescanned for bundles.
+    /// looks usable it is tried again: at once, then after 2 s, doubling up to
+    /// a minute — and at once again whenever a link, an address, the route or
+    /// the name server changes, which is what usually ends a failure. A drive
+    /// plugged in or pulled out is rescanned for bundles. Looking costs a few
+    /// sysfs and procfs reads, so it is done four times a second.
     pub fn watch(self: &Arc<Self>) {
-        const TICK: Duration = Duration::from_secs(1);
-        const FIRST_RETRY: Duration = Duration::from_secs(5);
+        const TICK: Duration = Duration::from_millis(250);
+        const FIRST_RETRY: Duration = Duration::from_secs(2);
         const MAX_RETRY: Duration = Duration::from_secs(60);
 
         let mut media = removable::present();
@@ -628,9 +649,15 @@ impl Controller {
         let mut next_try: Option<Instant> = None;
         // Since when each link has been seen without a carrier.
         let mut no_carrier_since: HashMap<String, Instant> = HashMap::new();
+        let mut last = connectivity::Connectivity::default();
         while !self.reboot_requested() {
             let excluded = self.excluded_links.lock().unwrap().clone();
             let mut now = connectivity::poll(&excluded);
+            if now.network_differs(&last) {
+                backoff = FIRST_RETRY;
+                next_try = None;
+            }
+            last = now.clone();
             for link in &mut now.links {
                 if link.carrier {
                     no_carrier_since.remove(&link.name);

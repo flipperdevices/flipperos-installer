@@ -46,6 +46,10 @@ pub struct Connectivity {
     pub links: Vec<Link>,
     /// Whether one of [`Self::links`] carries a default route.
     pub default_route: bool,
+    /// Whether a name server is configured. The DHCP client writes it after
+    /// the address and the route, and a lookup started before then gets
+    /// nowhere — on musl only after a 5 s timeout.
+    pub resolver: bool,
     /// Whether the clock is late enough for certificates to check out.
     pub clock_ok: bool,
     /// Removable SD and USB disks present, by device node.
@@ -59,10 +63,33 @@ pub struct Connectivity {
 
 impl Connectivity {
     /// Whether a fetch from the internet could get anywhere: a link with an
-    /// address, and a route out.
+    /// address, a route out, and a name server to look the server up with.
     pub fn online(&self) -> bool {
-        self.default_route && self.links.iter().any(|l| l.carrier && l.addr.is_some())
+        self.default_route
+            && self.resolver
+            && self.links.iter().any(|l| l.carrier && l.addr.is_some())
     }
+
+    /// Whether the way out differs from `other`'s in anything a fetch depends
+    /// on: a link's carrier or address, the route, the name server. Each such
+    /// change is worth a fresh attempt, whatever the backoff says.
+    pub fn network_differs(&self, other: &Connectivity) -> bool {
+        self.default_route != other.default_route
+            || self.resolver != other.resolver
+            || self.links.len() != other.links.len()
+            || self
+                .links
+                .iter()
+                .zip(&other.links)
+                .any(|(a, b)| a.name != b.name || a.carrier != b.carrier || a.addr != b.addr)
+    }
+}
+
+/// Whether `resolv_conf` names a name server.
+pub fn has_resolver(resolv_conf: &str) -> bool {
+    resolv_conf
+        .lines()
+        .any(|l| l.split_whitespace().next() == Some("nameserver"))
 }
 
 /// The status window's text, built here once so the frontends say the same.
@@ -120,6 +147,7 @@ fn network_status(s: &AppState) -> String {
         _ if !link.carrier => "no cable plugged in".to_string(),
         None => format!("{name}: waiting for an address"),
         Some(addr) if !c.default_route => format!("{name} {addr}: no route out"),
+        Some(addr) if !c.resolver => format!("{name} {addr}: no name server"),
         Some(addr) if !c.clock_ok => format!("{name} {addr}: setting the clock"),
         Some(addr) => match (&s.catalog.channels.state, c.retry_in) {
             (LoadState::Loaded, _) => format!("{name} {addr}: connected"),
@@ -173,6 +201,7 @@ pub fn poll(excluded: &[String]) -> Connectivity {
             &names,
         ),
         links,
+        resolver: has_resolver(&fs::read_to_string("/etc/resolv.conf").unwrap_or_default()),
         clock_ok: clock_ok_at(SystemTime::now()),
         media: removable::present(),
         retry_in: None,
@@ -293,16 +322,61 @@ usb0\t00F1A8C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0
         let mut c = Connectivity {
             links: vec![link(true, Some(Ipv4Addr::new(192, 168, 1, 23)))],
             default_route: true,
+            resolver: true,
             ..Connectivity::default()
         };
         assert!(c.online());
         c.default_route = false;
         assert!(!c.online(), "no route out");
         c.default_route = true;
+        c.resolver = false;
+        assert!(!c.online(), "no name server to look the server up with");
+        c.resolver = true;
         c.links = vec![link(true, None)];
         assert!(!c.online(), "cable in, no lease yet");
         c.links = vec![link(false, Some(Ipv4Addr::new(192, 168, 1, 23)))];
         assert!(!c.online(), "cable pulled, address left behind");
+    }
+
+    #[test]
+    fn a_name_server_is_a_nameserver_line() {
+        assert!(has_resolver(
+            "# udhcpc\nsearch lan\nnameserver 192.168.1.1\n"
+        ));
+        assert!(has_resolver("nameserver\t127.0.0.53"));
+        assert!(!has_resolver(""));
+        assert!(!has_resolver("search lan\n# nameserver 1.1.1.1\n"));
+    }
+
+    #[test]
+    fn only_what_a_fetch_needs_counts_as_a_network_change() {
+        let base = Connectivity {
+            checked: true,
+            links: vec![Link {
+                name: "eth0".into(),
+                carrier: true,
+                addr: None,
+                connecting: false,
+            }],
+            ..Connectivity::default()
+        };
+        let mut c = base.clone();
+        // The clock, the media, the retry countdown: not the way out.
+        c.clock_ok = true;
+        c.media = vec!["/dev/sda".into()];
+        c.retry_in = Some(3);
+        assert!(!c.network_differs(&base));
+        // An address, a route, a name server, a carrier: each is.
+        for change in [
+            |c: &mut Connectivity| c.links[0].addr = Some(Ipv4Addr::new(10, 0, 0, 7)),
+            |c: &mut Connectivity| c.default_route = true,
+            |c: &mut Connectivity| c.resolver = true,
+            |c: &mut Connectivity| c.links[0].carrier = false,
+        ] {
+            let mut c = base.clone();
+            change(&mut c);
+            assert!(c.network_differs(&base), "{c:?}");
+        }
     }
 
     fn local_bundle() -> crate::core::model::BundleRef {
@@ -393,6 +467,9 @@ usb0\t00F1A8C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0
         s.connectivity = c.clone();
         assert_eq!(net(&s), "eth1 10.0.0.7: no route out");
         c.default_route = true;
+        s.connectivity = c.clone();
+        assert_eq!(net(&s), "eth1 10.0.0.7: no name server");
+        c.resolver = true;
         s.connectivity = c.clone();
         assert_eq!(net(&s), "eth1 10.0.0.7: setting the clock");
         c.clock_ok = true;
