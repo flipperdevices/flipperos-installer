@@ -629,16 +629,27 @@ impl Controller {
                 Phase::Installing | Phase::Provisioning | Phase::Receiving
             );
 
-            if now.media != media && quiet {
-                self.media_changed(&media, &now.media);
-                media = now.media.clone();
+            let online = now.online();
+            let media_changed = now.media != media;
+            let new_media = now.media.clone();
+            // Published before anything below, which can take a while.
+            now.retry_in = next_try.map(|t| t.saturating_duration_since(Instant::now()).as_secs());
+            self.update_connectivity(now);
+
+            if media_changed && quiet {
+                self.media_changed(&media, &new_media);
+                media = new_media;
             }
 
             let index_read = self.snapshot().catalog.channels.state == LoadState::Loaded;
-            if index_read || !now.online() {
+            if index_read || !online {
                 backoff = FIRST_RETRY;
                 next_try = None;
-            } else if quiet && next_try.is_none_or(|t| Instant::now() >= t) {
+            } else if quiet
+                // The first search, or an operator's Refresh, is already at it.
+                && !self.refreshing.load(Ordering::SeqCst)
+                && next_try.is_none_or(|t| Instant::now() >= t)
+            {
                 if next_try.is_none() {
                     self.log("network is up; reading the update index");
                 }
@@ -650,8 +661,6 @@ impl Controller {
                 }
             }
 
-            now.retry_in = next_try.map(|t| t.saturating_duration_since(Instant::now()).as_secs());
-            self.update_connectivity(now);
             std::thread::sleep(TICK);
         }
     }

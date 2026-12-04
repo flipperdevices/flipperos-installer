@@ -52,14 +52,16 @@ fn main() -> ExitCode {
     controller.log(format!("flipperos-installer {}", version::describe()));
 
     // Discover hardware and sources off the UI thread; results stream into both
-    // frontends via the controller's subscribers. The same thread then stays
-    // on to watch for the network and removable media coming and going.
+    // frontends via the controller's subscribers. Watching the network and
+    // removable media starts as soon as the hardware is known, beside the
+    // first search, which can take a while without a network.
     {
         let ctrl = Arc::clone(&controller);
         std::thread::spawn(move || {
             ctrl.discover();
+            let watcher = Arc::clone(&ctrl);
+            std::thread::spawn(move || watcher.watch());
             ctrl.refresh_sources();
-            ctrl.watch();
         });
     }
 
