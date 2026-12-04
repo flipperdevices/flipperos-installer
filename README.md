@@ -319,10 +319,15 @@ published from the update indexer's `directory.json` (`--bundle-index` to point
 it elsewhere), fetched with gzip at startup and on every Refresh. The installer
 does not bring the network up itself — the initramfs runs DHCP on every
 Ethernet interface in the background and sets the clock from NTP once a lease
-arrives — so it watches for that: whenever an Ethernet link has an address and a
-default route while the index has not been read, it tries again, at once and
-then backing off from 5 s to a minute. A USB drive or SD card plugged in or
-pulled out is rescanned for bundles the same way, without a Refresh. It relies on the index alone,
+arrives — so it watches for that, four times a second. The index is fetched only
+once an Ethernet link has an address, a default route and a name server: a
+lookup started any earlier gets nowhere, and on the shipped (musl) build it
+holds everything up for a 5 s timeout. While the index has not been read it is
+tried again at once, then backing off from 2 s to a minute, and at once again
+whenever a link, an address, the route or the name server changes. A USB drive
+or SD card plugged in or pulled out is rescanned for bundles the same way,
+without a Refresh, and the drives are always scanned before the network is
+tried. It relies on the index alone,
 not on the layout above: each version's build directory is wherever the index
 says its manifest is, or, while the index does not list manifests, wherever its
 `*.tar.zst` is, and every file is downloaded from there. The `dev` channel is
