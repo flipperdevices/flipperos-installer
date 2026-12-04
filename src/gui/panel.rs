@@ -22,8 +22,9 @@ use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::time::Duration;
 
-use flipper_ui::evdev::EvdevSource;
+use flipper_ui::evdev::{EvdevSource, TouchpadSource};
 use flipper_ui::kms::KmsSink;
+use flipper_ui::platform::Touch;
 use flipper_ui::slint_render::render_into;
 use flipper_ui::{FlipperKey, Frame, FrameSink, Gray8, InputSource, PANEL_H, PANEL_W};
 use slint::platform::software_renderer::MinimalSoftwareWindow;
@@ -69,6 +70,43 @@ fn key_text(key: FlipperKey) -> Option<SharedString> {
     })
 }
 
+/// How far a finger travels on the pad, in its own units, to scroll one line.
+/// The same step the on-screen keyboard in `flipper-ui` takes per row
+/// (`TP_Y_UNITS_PER_STEP`), which was tuned on this pad by hand.
+const PAD_UNITS_PER_LINE: i32 = 90;
+
+/// Turns touchpad strokes into whole lines of scrolling.
+///
+/// The pad reports where the finger is, not how it moved, so a stroke is
+/// anchored where it touches down and every [`PAD_UNITS_PER_LINE`] it travels
+/// from there is a line; the anchor then moves on by what was spent, so a slow
+/// stroke scrolls as far as a quick one of the same length.
+#[derive(Debug, Default)]
+struct SwipeScroll {
+    anchor: Option<i32>,
+}
+
+impl SwipeScroll {
+    /// Take one report; return how many lines to scroll, positive to bring
+    /// later lines into view. A finger moving up the pad does that, as content
+    /// follows the finger on a touch screen.
+    fn feed(&mut self, touch: Touch) -> i32 {
+        if !touch.down {
+            self.anchor = None;
+            return 0;
+        }
+        let Some(anchor) = self.anchor else {
+            self.anchor = Some(touch.y);
+            return 0;
+        };
+        let lines = (anchor - touch.y) / PAD_UNITS_PER_LINE;
+        if lines != 0 {
+            self.anchor = Some(anchor - lines * PAD_UNITS_PER_LINE);
+        }
+        lines
+    }
+}
+
 /// The panel, the buttons, and the frame buffer between them.
 pub(crate) struct Panel {
     sink: KmsSink,
@@ -76,6 +114,10 @@ pub(crate) struct Panel {
     /// i2c and their probe can fail, and a device whose buttons are dead still
     /// has to show an install running.
     input: Option<EvdevSource>,
+    /// The touchpad beside the screen, `None` on a board without one, or with
+    /// a driver that did not probe — the buttons do everything it does.
+    pad: Option<TouchpadSource>,
+    swipe: SwipeScroll,
     /// Reused across frames, so the steady state allocates nothing.
     frame: Vec<Gray8>,
     debug_keys: bool,
@@ -157,12 +199,32 @@ impl Panel {
             }
         };
 
+        let pad = match TouchpadSource::open() {
+            Ok(pad) => Some(pad),
+            Err(e) => {
+                eprintln!("gui: no touchpad, so no swipe scrolling: {e}");
+                None
+            }
+        };
+
         Ok(Self {
             sink,
             input,
+            pad,
+            swipe: SwipeScroll::default(),
             frame: Vec::new(),
             debug_keys,
         })
+    }
+
+    /// Drain the touchpad, and return how many lines its strokes scrolled
+    /// (negative: back towards earlier lines).
+    pub(crate) fn pump_swipes(&mut self) -> i32 {
+        let mut lines = 0;
+        while let Some(touch) = self.pad.as_mut().and_then(TouchpadSource::poll) {
+            lines += self.swipe.feed(touch);
+        }
+        lines
     }
 
     /// Drain every pending button event into `window`.
@@ -209,12 +271,16 @@ impl Panel {
             .map_err(|e| format!("panel commit: {e}"))
     }
 
-    /// Block until a button is pressed or [`TICK`] elapses.
+    /// Block until a button is pressed, the touchpad is touched, or [`TICK`]
+    /// elapses.
     pub(crate) fn wait(&self) {
-        let borrowed = match self.input.as_ref() {
+        let mut borrowed = match self.input.as_ref() {
             Some(source) => source.fds(),
             None => Vec::new(),
         };
+        if let Some(pad) = self.pad.as_ref() {
+            borrowed.push(pad.fd());
+        }
         if borrowed.is_empty() {
             std::thread::sleep(TICK);
             return;
@@ -267,6 +333,36 @@ mod tests {
             key_text(FlipperKey::Back).unwrap(),
             SharedString::from(char::from(K::Backspace))
         );
+    }
+
+    fn touch(y: i32, down: bool) -> Touch {
+        Touch { x: 500, y, down }
+    }
+
+    /// A stroke scrolls a line per step it travels, whatever it is sampled at;
+    /// jitter under a step scrolls nothing; lifting the finger ends the stroke.
+    #[test]
+    fn a_swipe_scrolls_by_the_distance_it_covers() {
+        let mut s = SwipeScroll::default();
+        // Touch down: an anchor, no movement yet.
+        assert_eq!(s.feed(touch(1000, true)), 0);
+        // Jitter in place.
+        assert_eq!(s.feed(touch(1000 - PAD_UNITS_PER_LINE + 1, true)), 0);
+        assert_eq!(s.feed(touch(1000 + 10, true)), 0);
+        // Up the pad by three steps in one report: three lines on.
+        assert_eq!(s.feed(touch(1000 - 3 * PAD_UNITS_PER_LINE, true)), 3);
+        // The same distance in small reports adds up to the same.
+        let mut total = 0;
+        for i in 1..=30 {
+            total += s.feed(touch(1000 - 3 * PAD_UNITS_PER_LINE - i * 9, true));
+        }
+        assert_eq!(total, 3, "270 units in steps of 9");
+        // Back down within the same stroke scrolls back.
+        assert_eq!(s.feed(touch(1000 - 4 * PAD_UNITS_PER_LINE, true)), -2);
+        // Lift, then touch down far away: a new stroke, not a jump.
+        assert_eq!(s.feed(touch(0, false)), 0);
+        assert_eq!(s.feed(touch(3000, true)), 0);
+        assert_eq!(s.feed(touch(3000 + PAD_UNITS_PER_LINE, true)), -1);
     }
 
     /// RUN starts the install and EXIT cancels; `ui/main.slint` matches them as

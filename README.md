@@ -203,6 +203,12 @@ logged but not executed. Pass `--no-dry-run` to actually flash. `--help` lists
 every flag; the bundle-specific ones are described under
 [Update bundles](#update-bundles).
 
+On the device's screen, an install replaces the selections with its own log,
+following the newest line above the progress bar. Up/Down, or a one-finger swipe
+on the touchpad, scroll back through it; scrolled to the end it follows again.
+Once the run is over, EXIT (`Back`) returns to the selections — to try again
+after a failure, say — and the next install brings the log back.
+
 Once a real install has finished, every frontend offers to reboot: `<ReBoot>`
 (Alt+B) in the serial console's button bar, the RUN soft button on the
 device, where it replaces Install, and a Reboot button under the web log. Use it

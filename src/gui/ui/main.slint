@@ -75,8 +75,15 @@ export component MainWindow inherits Window {
     in property <string> device-type-text;
     // Idle summary line, e.g. "3 targets, 14 builds found".
     in property <string> info-text;
-    // Latest activity-log line, shown under the progress bar while running.
+    // Latest activity-log line, shown under the progress bar once the log view
+    // has been left.
     in property <string> status-text;
+    // The current install's log, one line per entry, which replaces the
+    // summary rows while it runs and after.
+    in property <string> log-text;
+    // Which run `log-text` is from; a new one brings the log view back,
+    // scrolled to its end.
+    in property <int> log-run;
     in property <float> progress;
     // Whether the Install soft button is live. The Install *row*'s own value
     // ("ready" / "in progress" / "incomplete") arrives with `summary-items`.
@@ -194,6 +201,38 @@ export component MainWindow inherits Window {
     // Scroll offset (in lines) of the status window's help text, and its limit.
     in-out property <int> source-scroll: 0;
     out property <int> source-max-scroll: 0;
+    // The install log view: its scroll offset and limit, whether it follows
+    // new lines (it does until scrolled back), and whether the operator has
+    // left it for the summary once the run ended.
+    in-out property <int> log-scroll: 0;
+    out property <int> log-max-scroll: 0;
+    in-out property <bool> log-follow: true;
+    in-out property <bool> log-dismissed: false;
+    property <bool> log-view: root.installing && !root.log-dismissed;
+
+    changed log-run => {
+        root.log-dismissed = false;
+        root.log-follow = true;
+        root.log-scroll = root.log-max-scroll;
+    }
+
+    // Scroll whichever text is on screen by `lines` (negative = back), as the
+    // touchpad asks. The install log stops following new lines once scrolled
+    // back, and follows again once brought to its end. Elsewhere — the menus —
+    // a swipe does nothing: it must not move a cursor the operator cannot see
+    // moving.
+    public function scroll-lines(lines: int) {
+        if (root.screen == 0 && root.log-view) {
+            root.log-scroll = max(0, min(root.log-max-scroll, root.log-scroll + lines));
+            root.log-follow = root.log-scroll >= root.log-max-scroll;
+        } else if (root.screen == 2) {
+            root.details-scroll = max(0, min(root.details-max-scroll, root.details-scroll + lines));
+        } else if (root.screen == 3) {
+            root.prompt-scroll = max(0, min(root.prompt-max-scroll, root.prompt-scroll + lines));
+        } else if (root.screen == 4) {
+            root.source-scroll = max(0, min(root.source-max-scroll, root.source-scroll + lines));
+        }
+    }
 
     function level-count() -> int { return root.level-items.length; }
     // First visible row, chosen so the cursor stays on screen.
@@ -296,6 +335,10 @@ export component MainWindow inherits Window {
                 || event.text == "z" || event.text == "Z") {
                 if (root.screen == 2) { root.screen = 1; }
                 else if (root.screen == 1) { root.back(); }
+                // Once the run is over, from its log back to the selections.
+                else if (root.screen == 0 && root.log-view && !root.busy) {
+                    root.log-dismissed = true;
+                }
                 return accept;
             }
 
@@ -347,6 +390,20 @@ export component MainWindow inherits Window {
                         || (root.screen == 1 && root.level-can-refresh))) {
                 root.refresh();
                 return accept;
+            }
+
+            // The install log in place of the summary rows: Up/Down scroll it,
+            // and there is no row for OK to act on.
+            if (root.screen == 0 && root.log-view) {
+                if (event.text == Key.UpArrow) {
+                    root.scroll-lines(-1);
+                    return accept;
+                }
+                if (event.text == Key.DownArrow) {
+                    root.scroll-lines(1);
+                    return accept;
+                }
+                return reject;
             }
 
             if (root.screen == 0) {
@@ -427,30 +484,49 @@ export component MainWindow inherits Window {
             // The five summary rows, as built by `core::menu::root_level`.
             // Five is the ceiling: the header, rule and status line leave room
             // for exactly this many 16px rows on a 144px panel.
-            for entry[i] in root.summary-items : MenuRow {
-                label: entry.text;
-                value: entry.detail;
-                dim-value: entry.dim;
-                action: entry.action;
-                selected: root.menu-index == i;
+            if !root.log-view : VerticalLayout {
+                spacing: 1px;
+                for entry[i] in root.summary-items : MenuRow {
+                    label: entry.text;
+                    value: entry.detail;
+                    dim-value: entry.dim;
+                    action: entry.action;
+                    selected: root.menu-index == i;
+                }
             }
 
-            Rectangle { vertical-stretch: 1; }
+            // Once an install starts the selections are settled, so its log
+            // takes their place, following new lines until scrolled back.
+            if root.log-view : TextPanel {
+                vertical-stretch: 1;
+                text: root.log-text;
+                scroll: root.log-scroll;
+                init => {
+                    root.log-max-scroll = self.max-scroll;
+                    root.log-scroll = self.max-scroll;
+                }
+                changed max-scroll => {
+                    root.log-max-scroll = self.max-scroll;
+                    if (root.log-follow) { root.log-scroll = self.max-scroll; }
+                }
+            }
 
-            // Idle: a one-line summary. Running: progress bar + latest log.
+            if !root.log-view : Rectangle { vertical-stretch: 1; }
+
+            // Idle: a one-line summary. Running: progress bar under the log.
+            // Back on the summary after a run: its last line.
             if !root.installing : Text {
                 text: root.info-text;
                 color: #8c8c8c;
                 overflow: elide;
             }
             // The bar is only shown while the run is in flight. Once it has
-            // ended, the status line ("installation complete", or the failure)
-            // stands in for the info line on its own — a 6px bar plus its
-            // spacing needs 7px the panel does not have once the soft buttons
-            // are back on screen, and the layout would take those pixels out of
-            // the 14px button bar, clipping the tabs.
+            // ended, the log (or the status line) says how it went on its own —
+            // a 6px bar plus its spacing needs 7px the panel does not have once
+            // the soft buttons are back on screen, and the layout would take
+            // those pixels out of the 14px button bar, clipping the tabs.
             if root.installing && root.busy : ProgressBar { progress: root.progress; }
-            if root.installing : Text {
+            if root.installing && !root.log-view : Text {
                 text: root.status-text;
                 color: #8c8c8c;
                 overflow: elide;
@@ -467,6 +543,10 @@ export component MainWindow inherits Window {
             // only way to end the session from the device.
             if root.screen == 0 : Rectangle {
                 height: 14px;
+                // Out of a finished run's log, back to the selections.
+                if root.log-view && !root.busy : SoftButton {
+                    x: root.sb-x(0); width: root.sb-w; caption: "Back";
+                }
                 if !root.busy : SoftButton {
                     x: root.sb-x(3); width: root.sb-w; caption: "Refresh";
                 }

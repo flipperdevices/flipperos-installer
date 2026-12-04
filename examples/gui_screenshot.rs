@@ -44,8 +44,8 @@ impl Platform for ScreenshotPlatform {
 
 /// One menu row. The tuple mirrors `core::menu::MenuItem`'s rendered fields:
 /// `(text, detail, icon, marker, drill, dim, action)` where `icon` is 0 none /
-/// 1 network / 2 sdcard and `marker` is 0 none / 1 unchecked / 2 checked /
-/// 3 committed choice.
+/// 1 network / 2 sdcard and `marker` is 0 none / 1 unchecked / 2 checked. A
+/// single choice carries no marker: the cursor opens on it.
 type Row<'a> = (&'a str, &'a str, i32, i32, bool, bool, bool);
 
 fn rows(items: &[Row]) -> ModelRc<MenuEntry> {
@@ -111,8 +111,9 @@ fn main() {
     ui.set_menu_index(4);
     shoot(&window, "02-summary-install");
 
-    // Summary during installation: progress bar + latest log line replace the
-    // idle info line, and the Install soft button disappears.
+    // During installation the log replaces the selections, following its
+    // newest line, with the progress bar beneath; the Install soft button
+    // disappears.
     let installing_summary: [Row; 5] = [
         ("Source", "nightly #15", 0, 0, true, false, false),
         ("Device", "/dev/mmcblk0 29.7 GiB", 0, 0, true, false, false),
@@ -121,16 +122,46 @@ fn main() {
         ("Install", "in progress", 0, 0, false, false, true),
     ];
     ui.set_summary_items(rows(&installing_summary));
+    let mut log: Vec<String> = vec![
+        "target /dev/mmcblk0 (emmc), u-boot u 2a5c1f0, build #15, profiles: Minimal + Desktop, Router".into(),
+        "fetch mode: verify first".into(),
+        "staging 6 artifact(s), 1.1 GiB, into /run/flipperos-cache".into(),
+    ];
+    for pct in (10..=100).step_by(10) {
+        log.push(format!("Minimal (full): {pct}% of 844.2 MiB"));
+    }
+    log.push("Minimal (full): sha256 ok".into());
+    log.push("verifying Desktop (incremental): 40%…".into());
+    ui.set_log_run(1);
+    ui.set_log_text(log.join("\n").into());
     ui.set_installing(true);
     ui.set_busy(true); // Phase::Installing is busy → Refresh soft button hidden.
     ui.set_progress(0.42);
     ui.set_can_install(false);
-    shoot(&window, "02b-summary-installing");
+    shoot(&window, "02b-install-log");
 
-    // Summary after a successful install (Phase::Done): the progress bar stays
-    // at 100%, Refresh is back, and the RUN slot now offers Reboot instead of
-    // Install. `can_reboot` is what swaps that caption. Done is not busy and the
-    // selection is still complete, so the Install row reads "ready" again.
+    // Scrolled back by hand: it stays there as lines arrive.
+    ui.invoke_scroll_lines(-6);
+    log.push("Desktop (incremental): sha256 ok".into());
+    ui.set_log_text(log.join("\n").into());
+    shoot(&window, "02c-install-log-scrolled");
+    ui.invoke_scroll_lines(100);
+
+    // A failed run (Phase::Failed): the log ends with why, the bar is gone, and
+    // Back leads to the selections to try again.
+    log.push(
+        "installation failed: /dev/mmcblk0 is in use: mounted at /mnt (umount it first)".into(),
+    );
+    ui.set_log_text(log.join("\n").into());
+    ui.set_busy(false);
+    ui.set_can_install(true);
+    shoot(&window, "02d-install-log-failed");
+
+    // Back on the summary after a successful install (Phase::Done): Refresh is
+    // back, the last log line stands in for the info line, and the RUN slot now
+    // offers Reboot instead of Install. `can_reboot` is what swaps that caption.
+    // Done is not busy and the selection is still complete, so the Install row
+    // reads "ready" again.
     let done_summary: [Row; 5] = [
         ("Source", "nightly #15", 0, 0, true, false, false),
         ("Device", "/dev/mmcblk0 29.7 GiB", 0, 0, true, false, false),
@@ -139,13 +170,13 @@ fn main() {
         ("Install", "ready", 0, 0, false, false, true),
     ];
     ui.set_summary_items(rows(&done_summary));
-    ui.set_busy(false);
     ui.set_progress(1.0);
-    ui.set_can_install(true);
     ui.set_can_reboot(true);
     ui.set_status_text("installation complete".into());
-    shoot(&window, "02c-summary-done");
+    ui.set_log_dismissed(true);
+    shoot(&window, "02e-summary-done");
     ui.set_can_reboot(false);
+    ui.set_log_dismissed(false);
 
     ui.set_summary_items(rows(&summary));
     ui.set_installing(false);
@@ -164,7 +195,7 @@ fn main() {
     let source: [Row; 6] = [
         ("Release", "", 1, 0, true, false, false),
         ("Release candidate", "", 1, 0, true, false, false),
-        ("Nightly", "", 1, 3, true, false, false),
+        ("Nightly", "", 1, 0, true, false, false),
         ("Dev", "", 1, 0, true, false, false),
         ("Local bundle", "1", 2, 0, true, false, false),
         drill("Custom development build", 0),
@@ -178,7 +209,7 @@ fn main() {
     ui.set_level_title("Nightly".into());
     ui.set_level_can_details(true);
     let builds: [Row; 10] = [
-        ("20260812-83ddb68-15", "#15", 1, 3, false, false, false),
+        ("20260812-83ddb68-15", "#15", 1, 0, false, false, false),
         ("20260811-83ddb68-14", "", 1, 0, false, false, false),
         ("20260810-83ddb68-13", "", 1, 0, false, false, false),
         ("20260809-83ddb68-12", "", 1, 0, false, false, false),
@@ -229,7 +260,7 @@ fn main() {
             "Download & verify",
             "check before writing",
             0,
-            3,
+            0,
             false,
             false,
             false,

@@ -818,6 +818,9 @@ pub struct AppState {
     /// reader that remembers this number can tell exactly which lines are new
     /// even after the buffer has wrapped; see [`Self::log_since`].
     pub log_seq: u64,
+    /// [`Self::log_seq`] when the current (or last) install or upload began, so
+    /// a view of its log can start there.
+    pub run_log_start: u64,
     /// Device types we can install onto: in bundle mode the boards the selected
     /// bundle ships U-Boot for, otherwise those from the image server's latest
     /// U-Boot build manifest. Empty until a catalog has been fetched.
@@ -864,6 +867,12 @@ impl AppState {
         let dropped = new.saturating_sub(held);
         let start = (held - new.min(held)) as usize;
         (dropped, &self.log[start..])
+    }
+
+    /// The log of the current (or last) install, upload included, as far as
+    /// the buffer still holds it.
+    pub fn run_log(&self) -> &[String] {
+        self.log_since(self.run_log_start).1
     }
 
     /// Whether the current selection is complete enough to start flashing.

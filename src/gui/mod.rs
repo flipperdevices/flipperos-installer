@@ -348,6 +348,12 @@ pub fn run_window(gui: Gui) -> Result<(), slint::PlatformError> {
         if panel.pump_keys(window.window()) {
             dirty = true;
         }
+        // A swipe scrolls whatever text is on screen; the UI decides what that is.
+        let lines = panel.pump_swipes();
+        if lines != 0 {
+            window.invoke_scroll_lines(lines);
+            dirty = true;
+        }
 
         for snapshot in snapshots.try_iter() {
             dirty = true;
@@ -493,6 +499,9 @@ fn apply_prompt(win: &MainWindow, state: &AppState, nav: &Nav) {
 const PROMPT_SCREEN: i32 = 3;
 /// `screen` value of the status window waiting for an update source.
 const SOURCE_SCREEN: i32 = 4;
+/// How much of an install's log the log view holds, newest last. The serial
+/// console and the web page have all of it.
+const LOG_VIEW_LINES: usize = 200;
 
 /// Push the menu rows and the navigation position into the Slint properties.
 ///
@@ -560,6 +569,18 @@ fn apply(win: &MainWindow, state: &AppState) {
     // Hide Refresh while discovery / install is in flight.
     win.set_busy(state.phase.is_busy());
     win.set_status_text(state.log.last().cloned().unwrap_or_default().into());
+    if installing {
+        // The run's newest lines only: the panel wraps and lays out all of
+        // what it is given on every change, in software.
+        let lines = state.run_log();
+        let log = lines[lines.len().saturating_sub(LOG_VIEW_LINES)..].join("\n");
+        // A progress update repeats the same text; leave it be, or the panel
+        // would lay it out again for nothing.
+        if win.get_log_text() != log.as_str() {
+            win.set_log_text(log.into());
+        }
+        win.set_log_run(state.run_log_start as i32);
+    }
     // What the current flow has to choose from: bundles for a bundle install,
     // the image server's builds for a custom one.
     let builds = match state.selection.mode {

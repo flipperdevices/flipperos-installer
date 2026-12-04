@@ -1508,6 +1508,10 @@ impl Controller {
                 self.log("cannot reprovision while another operation is running");
                 return;
             }
+            // An install that follows on begins here, and so does its log.
+            if then_install {
+                state.run_log_start = state.log_seq;
+            }
             state.phase = Phase::Provisioning;
         }
         self.notify();
@@ -1803,6 +1807,11 @@ impl Controller {
             if !state.selection_complete() {
                 return Err("incomplete selection".to_string());
             }
+            // Taken over from an upload or a reprovision, the run began with
+            // that, and its log with it.
+            if !handover {
+                state.run_log_start = state.log_seq;
+            }
             state.phase = Phase::Installing;
             state.progress = 0.0;
         }
@@ -1837,6 +1846,7 @@ impl Controller {
             if !state.phase.accepts_upload() {
                 return Err(format!("the installer is busy ({})", state.phase.label()));
             }
+            state.run_log_start = state.log_seq;
             state.phase = Phase::Receiving;
             state.progress = 0.0;
         }
