@@ -4,7 +4,7 @@
 # creates on every install. It mirrors the build recipe
 # (flipperone-linux-build-scripts/debian-rk3576-img.yaml).
 #
-# The per-profile root subvolumes (@Minimal, @Desktop, @Router, …) are NOT
+# The per-profile root subvolumes (@Basic, @Desktop-Computer, @Router, …) are NOT
 # listed here: they are received from the selected snapshot streams and are
 # recreated at the Btrfs top level by `btrfs receive`.
 #

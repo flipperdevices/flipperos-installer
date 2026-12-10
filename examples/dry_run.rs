@@ -120,7 +120,14 @@ fn main() {
             .map(|b| b.summary())
             .unwrap_or_else(|| "(none)".to_string())
     );
-    println!("  profiles: Minimal + {:?}", state.selection.profiles);
+    println!(
+        "  profiles: {} + {:?}",
+        state
+            .selected_build()
+            .and_then(|b| b.base())
+            .map_or("(no base)", |p| p.name.as_str()),
+        state.selection.profiles
+    );
     println!("  ready   : {}", state.can_install());
     if let Some(e) = &state.bundle_error {
         println!("  bundle error: {e}");

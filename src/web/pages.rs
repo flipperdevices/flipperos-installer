@@ -188,9 +188,9 @@ pub fn index(state: &AppState, values: &FormValues, error: Option<&str>, host: &
          <input type=\"text\" id=\"profiles\" name=\"profiles\" value=\"{}\" \
          list=\"profile-hints\" autocomplete=\"off\" spellcheck=\"false\">\
          <datalist id=\"profile-hints\"><option value=\"all\"><option value=\"none\">\
-         </datalist><p class=\"hint\"><code>all</code>, <code>none</code> (Minimal only), \
-         or names from the bundle, e.g. <code>Desktop, Router</code>. Minimal is always \
-         installed.</p></div>",
+         </datalist><p class=\"hint\"><code>all</code>, <code>none</code> (the base profile \
+         only), or names from the bundle, e.g. <code>Router, TV-Media-Box</code>. The base \
+         profile is always installed.</p></div>",
         escape(&values.profiles)
     );
 

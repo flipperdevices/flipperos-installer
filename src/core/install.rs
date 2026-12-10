@@ -23,7 +23,7 @@
 //!      firmware meant for a system that is not there; a failure here fails the
 //!      run even though the system is installed.
 //!   8. Record the builds installed from in the metadata partition, through the
-//!      Minimal profile's own `flipmeta`.
+//!      base profile's own `flipmeta`.
 
 use std::fs::OpenOptions;
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -36,7 +36,7 @@ use crate::core::model::{
     human_bytes, FetchMode, ImageFile, InstallMode, McuInfo, PackFile, ProfilePack, Source,
     StorageDevice, StorageKind, UbootBuild,
 };
-use crate::core::{catalog, fetch, mcu, metadata, stage, storage, ufs};
+use crate::core::{catalog, fetch, mcu, metadata, model, stage, storage, ufs};
 
 // GPT layout used by FlipperOS images, as byte offsets from the start of disk.
 // These are absolute byte offsets, independent of the device's sector size;
@@ -331,9 +331,10 @@ pub fn run(ctrl: &Arc<Controller>) -> Result<()> {
     if !uboot.loaded {
         return Err("u-boot build manifest not loaded yet".to_string());
     }
-    if build.minimal().is_none() {
-        return Err("snapshot build has no Minimal profile".to_string());
-    }
+    let base_name = model::base_profile(&build.profiles)
+        .map_err(|e| format!("snapshot build has {e}"))?
+        .name
+        .clone();
     // The boot menu goes to the loader partition and the recovery system to a
     // logical unit of its own, and only a UFS target has either to spare —
     // everywhere else U-Boot occupies the partition and there are no logical units
@@ -353,7 +354,7 @@ pub fn run(ctrl: &Arc<Controller>) -> Result<()> {
         .collect();
 
     ctrl.log(format!(
-        "target {} ({}), u-boot {}, build {}, profiles: Minimal{}{}{}",
+        "target {} ({}), u-boot {}, build {}, profiles: {base_name}{}{}{}",
         device.path,
         device.kind.as_str(),
         uboot.label,
@@ -472,11 +473,11 @@ pub fn run(ctrl: &Arc<Controller>) -> Result<()> {
         FetchMode::VerifyFirst => plan.iter().map(|a| transfer_weight(a.size)).sum(),
         FetchMode::Stream => 0,
     };
-    let minimal_size = build
-        .minimal()
-        .and_then(|m| m.full.as_ref())
+    let base_size = build
+        .base()
+        .and_then(|b| b.full.as_ref())
         .map_or(0, |f| f.size_bytes);
-    let deploying: u64 = std::iter::once(minimal_size)
+    let deploying: u64 = std::iter::once(base_size)
         .chain(
             extras
                 .iter()
@@ -541,12 +542,11 @@ pub fn run(ctrl: &Arc<Controller>) -> Result<()> {
             None
         }
     };
-    // The Minimal pack and the extras were cloned out of `build` before staging
+    // The base pack and the extras were cloned out of `build` before staging
     // rewrote its locations, so take them again from the staged copy.
-    let minimal = build
-        .minimal()
-        .cloned()
-        .ok_or("snapshot build has no Minimal profile")?;
+    let base_profile = model::base_profile(&build.profiles)
+        .map_err(|e| format!("snapshot build has {e}"))?
+        .clone();
     let extras: Vec<ProfilePack> = build
         .extra_profiles()
         .filter(|p| state.selection.profiles.iter().any(|n| n == &p.name))
@@ -694,25 +694,25 @@ pub fn run(ctrl: &Arc<Controller>) -> Result<()> {
             )?;
         }
 
-        // 5a. Minimal base: full stock pack.
-        let minimal_full = minimal
+        // 5a. The base profile: the build's sole full stock pack.
+        let base_full = base_profile
             .full
             .as_ref()
-            .ok_or("Minimal profile has no full pack")?;
+            .ok_or_else(|| format!("profile {} has no full pack", base_profile.name))?;
         deploy_profile(
             cfg,
             ctrl,
             &mnt,
             &root_part,
             &fs_layout,
-            &minimal,
-            minimal_full,
+            &base_profile,
+            base_full,
             "full",
             policy,
             &mut ticker,
         )?;
 
-        // 5b. Extra profiles: incremental packs on top of Minimal.
+        // 5b. Extra profiles: incremental packs on top of the base.
         for p in &extras {
             let inc = p
                 .incremental
@@ -754,7 +754,7 @@ pub fn run(ctrl: &Arc<Controller>) -> Result<()> {
             mcu_updated == Ok(true),
         )
         .to_json()
-        .and_then(|json| write_metadata(cfg, ctrl, &device.path, &root_part, &minimal, &json));
+        .and_then(|json| write_metadata(cfg, ctrl, &device.path, &root_part, &base_profile, &json));
         if let Err(e) = recorded {
             ctrl.log(format!("warning: metadata partition not written: {e}"));
         }
@@ -1562,7 +1562,7 @@ fn receive_pack(
     // The packs are zstd-compressed `btrfs send` streams. Decompress in-process
     // (libzstd via the `zstd` crate) and pipe the stream into `btrfs receive` at
     // `target`, which recreates the sent subvolume there. Stock packs go under
-    // @stock-snapshots (incrementals find their Minimal parent in the same
+    // @stock-snapshots (incrementals find their base parent in the same
     // directory); the /home seed is received at the Btrfs top level.
     if cfg.dry_run {
         ctrl.log(format!(

@@ -31,7 +31,7 @@ use crate::core::model::{
     BuildDetails, BuildMeta, BundleLocation, BundleRef, ImageFile, PackFile, ProfilePack,
     SelectedBundle, SnapshotBuild, Source, SourceStamp, UbootBuild,
 };
-use crate::core::{archive, catalog, fetch, mcu};
+use crate::core::{archive, catalog, fetch, mcu, model};
 
 pub type Result<T> = std::result::Result<T, String>;
 
@@ -428,18 +428,9 @@ pub fn resolve(
             entry.full = Some(pack);
         }
     }
-    // Minimal first, then the rest alphabetically — the order the profile list
-    // uses for a rootfs build.
-    profiles.sort_by(|a, b| {
-        b.is_minimal()
-            .cmp(&a.is_minimal())
-            .then_with(|| a.name.cmp(&b.name))
-    });
-    if !profiles.iter().any(|p| p.is_minimal()) {
-        return Err(format!(
-            "bundle {} ships no Minimal profile pack",
-            reference.dir
-        ));
+    model::sort_profiles(&mut profiles);
+    if let Err(e) = model::base_profile(&profiles) {
+        return Err(format!("bundle {} ships {e}", reference.dir));
     }
 
     let build = SnapshotBuild {
@@ -568,8 +559,9 @@ pub fn upload_filter(
                 if catalog::parse_home_pack(fname).is_some() {
                     return true;
                 }
+                // A full pack is the base, which every install needs.
                 match catalog::parse_pack(fname) {
-                    Some((name, _, false)) => name.eq_ignore_ascii_case("minimal"),
+                    Some((_, _, false)) => true,
                     Some((name, _, true)) => extras.contains(&name),
                     None => true,
                 }
@@ -592,11 +584,12 @@ pub fn upload_filter(
 /// The extra profiles an operator asked for by name, as the build spells them.
 ///
 /// `spec` is `all` (every extra profile; also what an empty spec means), `none`
-/// (Minimal alone), or names separated by commas or whitespace, matched without
-/// regard to case. Minimal is always deployed, so naming it is accepted and
+/// (the base alone), or names separated by commas or whitespace, matched without
+/// regard to case. The base is always deployed, so naming it is accepted and
 /// adds nothing. An unknown name is an error that lists the valid ones, so a
 /// typo cannot silently install less than was asked for.
 pub fn parse_profiles(spec: &str, build: &SnapshotBuild) -> Result<Vec<String>> {
+    let base = build.base().map_or("", |p| p.name.as_str());
     let available: Vec<&str> = build.extra_profiles().map(|p| p.name.as_str()).collect();
     let spec = spec.trim();
     if spec.is_empty() || spec.eq_ignore_ascii_case("all") {
@@ -610,16 +603,17 @@ pub fn parse_profiles(spec: &str, build: &SnapshotBuild) -> Result<Vec<String>> 
         .split(|c: char| c == ',' || c.is_whitespace())
         .filter(|w| !w.is_empty())
     {
-        if word.eq_ignore_ascii_case("minimal") {
+        if word.eq_ignore_ascii_case(base) {
             continue;
         }
         let Some(name) = available.iter().find(|n| n.eq_ignore_ascii_case(word)) else {
             return Err(format!(
-                "this bundle has no profile '{word}' (it has: Minimal{})",
-                available
-                    .iter()
-                    .map(|n| format!(", {n}"))
-                    .collect::<String>()
+                "this bundle has no profile '{word}' (it has: {})",
+                std::iter::once(base)
+                    .chain(available.iter().copied())
+                    .filter(|n| !n.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ));
         };
         if !out.iter().any(|o| o == name) {
@@ -946,7 +940,7 @@ mod tests {
         assert!(bundle.uboot.loaded);
         assert!(bundle.build.loaded);
 
-        // Profiles: Minimal first, then alphabetical.
+        // Profiles: the base first, then alphabetical.
         let names: Vec<&str> = bundle
             .build
             .profiles
@@ -966,12 +960,12 @@ mod tests {
 
         // The profile build number comes from the pack filename (the rootfs
         // build), not from the bundle's own build number.
-        let minimal = bundle.build.minimal().unwrap();
-        assert_eq!(minimal.build, "917");
-        assert_eq!(minimal.stock_subvol(), "@Minimal_917_stock");
+        let base = bundle.build.base().unwrap();
+        assert_eq!(base.build, "917");
+        assert_eq!(base.stock_subvol(), "@Minimal_917_stock");
         assert_eq!(bundle.build.build_number, Some(15));
 
-        let full = minimal.full.as_ref().unwrap();
+        let full = base.full.as_ref().unwrap();
         assert_eq!(full.size_bytes, 885256880);
         assert_eq!(
             full.sha256.as_deref(),
@@ -1159,7 +1153,45 @@ mod tests {
     }
 
     #[test]
-    fn missing_minimal_pack_is_an_error() {
+    fn the_full_pack_is_the_base_whatever_its_name() {
+        let mut manifest = parse(MANIFEST);
+        for f in &mut manifest.files {
+            f.path = f
+                .path
+                .replace("/Minimal_", "/Basic_")
+                .replace("/Desktop_", "/Desktop-Computer_");
+        }
+        let reference = nightly("x");
+        let bundle = resolve(
+            &reference,
+            &reference.location,
+            &manifest,
+            "flipper-one",
+            None,
+        )
+        .unwrap();
+        let build = &bundle.build;
+        assert_eq!(build.base().unwrap().name, "Basic");
+        let extras: Vec<&str> = build.extra_profiles().map(|p| p.name.as_str()).collect();
+        assert_eq!(
+            extras,
+            ["Desktop-Computer", "No-Graphics", "Router", "TV-Media-Box"]
+        );
+        assert!(parse_profiles("basic", build).unwrap().is_empty());
+        let err = parse_profiles("Desktop", build).unwrap_err();
+        assert!(
+            err.contains("Basic, Desktop-Computer, No-Graphics"),
+            "{err}"
+        );
+
+        let keep = upload_filter(&manifest, "flipper-one", None, &[]);
+        assert!((keep.filter)(std::path::Path::new(
+            "profile-packs/Basic_917_stock_pack.zst"
+        )));
+    }
+
+    #[test]
+    fn missing_full_pack_is_an_error() {
         let mut manifest = parse(MANIFEST);
         manifest.files.retain(|f| !f.path.contains("Minimal"));
         let reference = nightly("x");
@@ -1171,7 +1203,28 @@ mod tests {
             None,
         )
         .unwrap_err();
-        assert!(err.contains("no Minimal profile pack"), "{err}");
+        assert!(err.contains("no full profile pack"), "{err}");
+    }
+
+    #[test]
+    fn several_full_packs_are_an_error() {
+        let mut manifest = parse(MANIFEST);
+        for f in &mut manifest.files {
+            f.path = f.path.replace("Router_917_stock_inc", "Router_917_stock");
+        }
+        let reference = nightly("x");
+        let err = resolve(
+            &reference,
+            &reference.location,
+            &manifest,
+            "flipper-one",
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("several full profile packs (Minimal, Router)"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -1275,7 +1328,6 @@ mod tests {
         assert!(kept("profile-packs/home_917_pack.zst"));
         assert!(kept("profile-packs/Desktop_917_stock_inc_pack.zst"));
         assert!(!kept("profile-packs/Router_917_stock_inc_pack.zst"));
-        assert!(!kept("profile-packs/Desktop_917_stock_pack.zst"));
         // Anything it does not recognise as someone else's stays.
         assert!(kept("flipperos-btrfs.toml"));
         assert!(kept("profile-packs/README"));

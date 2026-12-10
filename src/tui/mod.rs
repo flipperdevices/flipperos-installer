@@ -804,7 +804,12 @@ fn render_status(state: &AppState) -> String {
         .selected_build()
         .map(|b| b.summary())
         .unwrap_or_else(|| "—".to_string());
-    let mut profiles = vec!["Minimal".to_string()];
+    let mut profiles: Vec<String> = state
+        .selected_build()
+        .and_then(|b| b.base())
+        .map(|p| p.name.clone())
+        .into_iter()
+        .collect();
     profiles.extend(state.selection.profiles.iter().cloned());
     let bar = progress_bar(state.progress);
     let source = match &state.bundle {

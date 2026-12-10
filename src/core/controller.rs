@@ -170,7 +170,7 @@ pub struct InstallRequest {
     pub bundle_root: String,
     /// Target whole-disk device; `None` keeps the current selection.
     pub target: Option<String>,
-    /// Extra profiles to deploy on top of Minimal, as the bundle spells them.
+    /// Extra profiles to deploy on top of the base, as the bundle spells them.
     pub profiles: Vec<String>,
     /// Bring a UFS target to the Flipper scheme first if it does not match it,
     /// or provision a blank one. Destructive, so never implied.
@@ -1749,13 +1749,14 @@ impl Controller {
         std::thread::spawn(move || this.load_profiles(&id));
     }
 
-    /// Toggle an extra profile on/off. Minimal is always deployed and cannot be
+    /// Toggle an extra profile on/off. The base is always deployed and cannot be
     /// toggled.
     pub fn toggle_profile(&self, name: &str, on: bool) {
-        if name.eq_ignore_ascii_case("minimal") {
-            return;
-        }
         self.update(|s| {
+            let base = s.selected_build().and_then(|b| b.base());
+            if base.is_some_and(|b| b.name == name) {
+                return;
+            }
             s.selection.profiles.retain(|p| p != name);
             if on {
                 s.selection.profiles.push(name.to_string());

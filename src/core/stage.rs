@@ -7,8 +7,8 @@
 //! with a wiped device and half an installation.
 //!
 //! Only what the run actually needs is staged: the U-Boot image for the detected
-//! board, the boot menu when the target is one that takes it, the Minimal full
-//! pack, the incremental pack of each selected profile, and the `/home` seed. For
+//! board, the boot menu when the target is one that takes it, the base profile's
+//! full pack, the incremental pack of each selected profile, and the `/home` seed. For
 //! a bundle that means well under the size of the published archive.
 //!
 //! [`FetchMode::VerifyFirst`]: crate::core::model::FetchMode::VerifyFirst
@@ -88,8 +88,10 @@ pub fn plan(
     if let Some(home) = &build.home_pack {
         out.push(pack_artifact("/home seed", home));
     }
-    if let Some(full) = build.minimal().and_then(|m| m.full.as_ref()) {
-        out.push(pack_artifact("Minimal (full)", full));
+    if let Some(base) = build.base() {
+        if let Some(full) = &base.full {
+            out.push(pack_artifact(&format!("{} (full)", base.name), full));
+        }
     }
     for p in extras {
         if let Some(inc) = &p.incremental {

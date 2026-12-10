@@ -439,9 +439,13 @@ fn root(state: &AppState) -> Level {
     let device = state
         .target()
         .map(|d| format!("{} {}", d.path, d.human_size()));
+    let base = state
+        .selected_build()
+        .and_then(|b| b.base())
+        .map_or("Base", |p| p.name.as_str());
     let profiles_value = match state.selection.profiles.len() {
-        0 => "Minimal".to_string(),
-        n => format!("Minimal +{n}"),
+        0 => base.to_string(),
+        n => format!("{base} +{n}"),
     };
 
     let mut items = vec![
@@ -863,11 +867,11 @@ fn profiles(state: &AppState) -> Level {
         None => items.push(MenuItem::inert("(no build selected)")),
         Some(build) if !build.loaded => items.push(MenuItem::inert("(loading\u{2026})")),
         Some(build) => {
-            if let Some(minimal) = build.minimal() {
-                // Minimal is always deployed, so it is shown checked and inert.
-                let mut item = MenuItem::plain(format!("{} (always)", minimal.name), Action::Inert)
+            if let Some(base) = build.base() {
+                // The base is always deployed, so it is shown checked and inert.
+                let mut item = MenuItem::plain(format!("{} (always)", base.name), Action::Inert)
                     .with_marker(Marker::Checked)
-                    .with_detail(pack_size(minimal));
+                    .with_detail(pack_size(base));
                 item.dim = true;
                 items.push(item);
             }
@@ -1420,7 +1424,8 @@ mod tests {
         let level = root_level(&s);
         assert_eq!(level.items[1].detail, "/dev/mmcblk0 32.0 GiB");
         assert!(!level.items[1].dim);
-        assert_eq!(level.items[2].detail, "Minimal +2");
+        // No build is selected to name the base after.
+        assert_eq!(level.items[2].detail, "Base +2");
         assert_eq!(level.items[3].detail, "stream");
     }
 
@@ -1601,7 +1606,7 @@ mod tests {
     }
 
     #[test]
-    fn profiles_level_is_multi_pick_with_minimal_pinned() {
+    fn profiles_level_is_multi_pick_with_the_base_pinned() {
         let mut s = state();
         s.bundle = None;
         s.selection.mode = InstallMode::Custom;
@@ -1614,7 +1619,7 @@ mod tests {
             build_number: Some(1),
             profiles: vec![
                 ProfilePack {
-                    name: "Minimal".into(),
+                    name: "Basic".into(),
                     build: "9".into(),
                     full: Some(PackFile {
                         location: "m".into(),
@@ -1647,9 +1652,9 @@ mod tests {
         let labels: Vec<&str> = level.items.iter().map(|i| i.text.as_str()).collect();
         assert_eq!(
             labels,
-            ["Minimal (always)", "(all extra profiles)", "Desktop"]
+            ["Basic (always)", "(all extra profiles)", "Desktop"]
         );
-        // Minimal cannot be toggled off.
+        // The base cannot be toggled off.
         assert_eq!(level.items[0].action, Action::Inert);
         assert_eq!(level.items[0].marker, Marker::Checked);
         assert_eq!(level.items[2].marker, Marker::Unchecked);

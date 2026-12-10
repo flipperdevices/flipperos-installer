@@ -445,17 +445,20 @@ fn plan(
             ),
         )
     })?;
+    let base = resolved
+        .build
+        .base()
+        .map_or("the base", |p| p.name.as_str());
+    let profiles: Vec<&str> = std::iter::once(base)
+        .chain(extras.iter().map(String::as_str))
+        .collect();
     ctx.ctrl.log(format!(
         "upload: bundle {} {}, keeping {} for {} with {}",
         manifest.bundle.name,
         manifest.bundle.version,
         human_bytes(needed),
         resolved.board_dir,
-        if extras.is_empty() {
-            "Minimal only".to_string()
-        } else {
-            format!("Minimal, {}", extras.join(", "))
-        }
+        profiles.join(", ")
     ));
     Ok((keep, extras))
 }

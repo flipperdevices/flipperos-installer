@@ -493,12 +493,9 @@ pub fn load_profiles(build: &SnapshotBuild) -> Result<BuildContents, String> {
         }
     }
 
-    // Minimal first, then the rest alphabetically.
-    profiles.sort_by(|a, b| {
-        b.is_minimal()
-            .cmp(&a.is_minimal())
-            .then_with(|| a.name.cmp(&b.name))
-    });
+    // A build without exactly one full pack still lists: it just cannot be
+    // installed, which the install path reports.
+    crate::core::model::sort_profiles(&mut profiles);
     Ok((bm.build.number, profiles, home_pack))
 }
 

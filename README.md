@@ -349,8 +349,8 @@ lists and the operator's profile selection call for.
 The **Fetch** row chooses when artifacts are checked:
 
 - `verify first` (the default) downloads exactly what the run needs — the U-Boot
-  image, the boot menu and recovery system on a UFS target, the Minimal full
-  pack, each selected incremental, the `/home` seed and the MCU firmware —
+  image, the boot menu and recovery system on a UFS target, the base profile's
+  full pack, each selected incremental, the `/home` seed and the MCU firmware —
   into `--cache-dir`, compares each against its manifest digest, and only then
   starts partitioning. A bad or truncated artifact therefore cannot leave a wiped
   device behind. The space needed (~0.9–1.5 GiB, the higher end of it on UFS,
@@ -386,7 +386,7 @@ The *custom development build* flow reads the image server's two-level catalog
 - **Snapshots (rootfs):** `/rootfs/manifest.json` lists build directories; each
   build's `manifest.json` contains per-profile packs
   `<Profile>_<build>_stock_pack.zst` (full) and `<Profile>_<build>_stock_inc_pack.zst`
-  (incremental delta vs. Minimal).
+  (incremental delta vs. the base profile).
 
 Every list is presented **newest first**, and the operator picks one build from
 each — any combination, which is what makes this the *custom* flow rather than the
@@ -399,9 +399,12 @@ more): each one on screen costs a manifest fetch, which adds up on a slow uplink
 A bundle install needs none of this, so the catalog is not read at all until the
 custom flow is opened (or the installer is started on it with `--custom`).
 
-Either way — bundle or custom pair — **Minimal is always deployed** (from its full
-pack); any extra profiles the operator selects are received from their
-**incremental** packs on top of Minimal. Packs are zstd-compressed `btrfs send`
+Either way — bundle or custom pair — **the base profile is always deployed**. It
+is whichever profile ships the build's one full (`_stock_pack`) pack, whatever
+it is called (`Minimal` in older builds, `Basic` in newer ones); a build with none, or
+with more than one, cannot be installed. Any extra profiles the operator selects
+are received from their **incremental** (`_stock_inc_pack`) packs on top of the
+base. Packs are zstd-compressed `btrfs send`
 streams, decompressed in-process and piped into `btrfs receive`.
 
 A removable-media mirror of the same `u-boot/` and `rootfs/` tree is picked up
@@ -636,7 +639,7 @@ NODATACOW) is described by a small TOML file that mirrors the build recipe. See
 
 At install time the installer prefers a `btrfs-layout.toml` shipped with the
 images and falls back to the copy compiled into the binary. Per-profile roots
-(`@Minimal`, `@Desktop`, …) are not listed there — they are received from the
+(`@Basic`, `@Desktop-Computer`, …) are not listed there — they are received from the
 selected snapshot packs.
 
 ## Status

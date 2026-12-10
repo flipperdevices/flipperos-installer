@@ -6,7 +6,7 @@
 //! installer, and either way it is handled by unpacking it into the scratch
 //! directory once, after which it is an ordinary unpacked bundle directory. That
 //! keeps member ordering irrelevant — in particular it avoids any dependency on
-//! an incremental pack appearing after the Minimal pack it is received on top of.
+//! an incremental pack appearing after the base pack it is received on top of.
 //!
 //! A local file is unpacked whole by [`unpack`]; a stream, which cannot be read
 //! twice, is unpacked selectively and verified on the way by [`unpack_stream`].
@@ -135,7 +135,7 @@ pub fn unpack(archive: &str, dest: &str, on_progress: &mut dyn FnMut(u64)) -> Re
         let mut out = fs::File::create(&out_path)
             .map_err(|e| format!("create {}: {e}", out_path.display()))?;
         // Copy in chunks so progress moves within a large member, not just
-        // between members (the Minimal pack alone is most of the archive).
+        // between members (the base pack alone is most of the archive).
         let mut buf = vec![0u8; 256 * 1024];
         loop {
             let n = match entry.read(&mut buf) {
@@ -385,7 +385,7 @@ mod tests {
     use super::*;
 
     /// Build a `tar.zst` in memory whose members are deliberately in an
-    /// inconvenient order (an incremental pack before the Minimal one it depends
+    /// inconvenient order (an incremental pack before the base one it depends
     /// on), to pin down that unpacking does not care.
     fn sample_archive(dir: &Path) -> String {
         let mut tar_bytes: Vec<u8> = Vec::new();

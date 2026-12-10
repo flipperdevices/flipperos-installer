@@ -341,29 +341,31 @@ pub struct PackFile {
 /// A profile within a snapshot build, with its full and/or incremental packs.
 #[derive(Clone, Debug)]
 pub struct ProfilePack {
-    /// Profile name as used on the server, e.g. `Minimal`, `Desktop`.
+    /// Profile name as used on the server, e.g. `Basic`, `Router`.
     pub name: String,
     /// Build number as it appears in the pack filenames, e.g. `694`.
     pub build: String,
     /// Full stock pack (`<name>_<build>_stock_pack.zst`).
     pub full: Option<PackFile>,
-    /// Incremental pack vs. Minimal (`<name>_<build>_stock_inc_pack.zst`).
+    /// Incremental pack vs. the base profile (`<name>_<build>_stock_inc_pack.zst`).
     pub incremental: Option<PackFile>,
 }
 
 impl ProfilePack {
-    /// Whether this profile is the mandatory Minimal base.
-    pub fn is_minimal(&self) -> bool {
-        self.name.eq_ignore_ascii_case("minimal")
+    /// Whether this profile is a base: one shipped as a full pack, which every
+    /// incremental pack is received on top of. The profiles get renamed from
+    /// time to time, so the pack kind is what tells the base apart, not its name.
+    pub fn is_base(&self) -> bool {
+        self.full.is_some()
     }
 
     /// Received (RO) stock subvolume name, matching the pack filename without
-    /// the `_pack.zst` suffix, e.g. `@Minimal_694_stock`.
+    /// the `_pack.zst` suffix, e.g. `@Basic_694_stock`.
     pub fn stock_subvol(&self) -> String {
         format!("@{}_{}_stock", self.name, self.build)
     }
 
-    /// Deployed (writable) root subvolume name, e.g. `@Minimal`.
+    /// Deployed (writable) root subvolume name, e.g. `@Basic`.
     pub fn root_subvol(&self) -> String {
         format!("@{}", self.name)
     }
@@ -436,15 +438,47 @@ impl SnapshotBuild {
         format_details(self.details.as_ref())
     }
 
-    /// The mandatory Minimal base profile, if present.
-    pub fn minimal(&self) -> Option<&ProfilePack> {
-        self.profiles.iter().find(|p| p.is_minimal())
+    /// The mandatory base profile, if the build has exactly one.
+    pub fn base(&self) -> Option<&ProfilePack> {
+        base_profile(&self.profiles).ok()
     }
 
-    /// Non-Minimal profiles the user may opt into.
+    /// Profiles the user may opt into on top of the base.
     pub fn extra_profiles(&self) -> impl Iterator<Item = &ProfilePack> {
-        self.profiles.iter().filter(|p| !p.is_minimal())
+        self.profiles.iter().filter(|p| !p.is_base())
     }
+}
+
+/// The base profile among a build's: the sole one shipped as a full pack.
+///
+/// Every other pack is an incremental received on top of it, so a build with no
+/// full pack has nothing to start from, and one with several leaves no way to
+/// tell which the incrementals were made against.
+pub fn base_profile(profiles: &[ProfilePack]) -> Result<&ProfilePack, String> {
+    let mut bases = profiles.iter().filter(|p| p.is_base());
+    match (bases.next(), bases.next()) {
+        (Some(base), None) => Ok(base),
+        (None, _) => Err("no full profile pack to use as the base".to_string()),
+        (Some(_), Some(_)) => Err(format!(
+            "several full profile packs ({}), so none can be told to be the base",
+            profiles
+                .iter()
+                .filter(|p| p.is_base())
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
+}
+
+/// Order a build's profiles as the lists show them: the base first, then the
+/// rest by name.
+pub fn sort_profiles(profiles: &mut [ProfilePack]) {
+    profiles.sort_by(|a, b| {
+        b.is_base()
+            .cmp(&a.is_base())
+            .then_with(|| a.name.cmp(&b.name))
+    });
 }
 
 // --- update bundles --------------------------------------------------------
@@ -686,7 +720,7 @@ pub struct Selection {
     pub mcu: Option<String>,
     /// Selected snapshot build id. [`InstallMode::Custom`] only.
     pub snapshot_build: Option<String>,
-    /// Extra profile names to deploy (Minimal is always deployed implicitly).
+    /// Extra profile names to deploy (the base is always deployed implicitly).
     pub profiles: Vec<String>,
     /// Whether we install from a bundle or from a hand-picked pair.
     pub mode: InstallMode,
@@ -873,7 +907,8 @@ impl AppState {
     }
 
     /// Whether the current selection is complete enough to start flashing.
-    /// Minimal is always deployed, so no extra profile selection is required.
+    /// The base profile is always deployed, so no extra profile selection is
+    /// required.
     pub fn can_install(&self) -> bool {
         !self.phase.is_busy() && self.selection_complete()
     }
@@ -883,7 +918,7 @@ impl AppState {
     pub fn selection_complete(&self) -> bool {
         self.selection.target_device.is_some()
             && self.selected_uboot().is_some()
-            && self.selected_build().and_then(|b| b.minimal()).is_some()
+            && self.selected_build().and_then(|b| b.base()).is_some()
     }
 
     /// Whether the machine can be rebooted from the UI.
