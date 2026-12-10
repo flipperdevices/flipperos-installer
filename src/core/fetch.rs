@@ -346,10 +346,8 @@ mod tests {
         sha.update(b"abc");
         let v = verify(sha, Some("00"));
         assert!(matches!(v, Verdict::Mismatch(_, _)));
-        let msg = v
-            .message("Minimal (full)")
-            .expect("a mismatch has a message");
-        assert!(msg.contains("Minimal (full)"), "{msg}");
+        let msg = v.message("Basic").expect("a mismatch has a message");
+        assert!(msg.contains("Basic"), "{msg}");
         assert!(msg.contains("ba7816bf"), "{msg}");
 
         let sha = Sha256::new();

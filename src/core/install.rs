@@ -707,7 +707,6 @@ pub fn run(ctrl: &Arc<Controller>) -> Result<()> {
             &fs_layout,
             &base_profile,
             base_full,
-            "full",
             policy,
             &mut ticker,
         )?;
@@ -726,7 +725,6 @@ pub fn run(ctrl: &Arc<Controller>) -> Result<()> {
                 &fs_layout,
                 p,
                 inc,
-                "incremental",
                 policy,
                 &mut ticker,
             )?;
@@ -824,13 +822,13 @@ fn deploy_profile(
     layout: &Layout,
     profile: &ProfilePack,
     pack: &PackFile,
-    kind: &str,
     policy: OnMismatch,
     ticker: &mut Ticker,
 ) -> Result<()> {
+    let what = &profile.name;
     ticker.begin(
         ctrl,
-        &format!("receiving {} ({kind})", profile.name),
+        &format!("receiving {what}"),
         transfer_weight(pack.size_bytes),
     );
 
@@ -839,7 +837,6 @@ fn deploy_profile(
     // periodic percentage so neither frontend sits on a frozen bar. Progress is
     // measured against the compressed pack size (what we read off the wire/disk).
     let (base, span) = ticker.step_span();
-    let what = format!("{} ({kind})", profile.name);
     let mut on_progress = receive_progress(
         ctrl,
         format!("receiving {what}"),
@@ -848,7 +845,7 @@ fn deploy_profile(
         pack.size_bytes,
     );
     let stock_dir = format!("{mnt}/{STOCK_SNAPSHOTS_DIR}");
-    receive_pack(cfg, ctrl, &stock_dir, pack, &what, policy, &mut on_progress)?;
+    receive_pack(cfg, ctrl, &stock_dir, pack, what, policy, &mut on_progress)?;
 
     ticker.begin(
         ctrl,

@@ -90,12 +90,12 @@ pub fn plan(
     }
     if let Some(base) = build.base() {
         if let Some(full) = &base.full {
-            out.push(pack_artifact(&format!("{} (full)", base.name), full));
+            out.push(pack_artifact(&base.name, full));
         }
     }
     for p in extras {
         if let Some(inc) = &p.incremental {
-            out.push(pack_artifact(&format!("{} (incremental)", p.name), inc));
+            out.push(pack_artifact(&p.name, inc));
         }
     }
     if let Some(mcu) = images.mcu_firmware {
@@ -652,15 +652,7 @@ mod tests {
         let p = plan(&uboot(), RawImages::default(), &b, &extras);
 
         let labels: Vec<&str> = p.iter().map(|a| a.label.as_str()).collect();
-        assert_eq!(
-            labels,
-            [
-                "u-boot image",
-                "/home seed",
-                "Minimal (full)",
-                "Desktop (incremental)"
-            ]
-        );
+        assert_eq!(labels, ["u-boot image", "/home seed", "Minimal", "Desktop"]);
         // Router was not selected, so it is never fetched.
         assert!(!p.iter().any(|a| a.label.starts_with("Router")));
         assert_eq!(p.iter().map(|a| a.size).sum::<u64>(), 42 + 7 + 100 + 20);
@@ -696,7 +688,7 @@ mod tests {
                 "boot menu image",
                 "recovery image",
                 "/home seed",
-                "Minimal (full)"
+                "Minimal"
             ]
         );
         assert_eq!(p[1].rel, "bootmenu-falcon.itb");
@@ -735,7 +727,7 @@ mod tests {
         assert_eq!(last.rel, "flipperone-mcu-firmware.uf2");
         assert_eq!(last.size, 33);
         assert_eq!(last.sha256.as_deref(), Some("cc"));
-        assert_eq!(p[p.len() - 2].label, "Desktop (incremental)");
+        assert_eq!(p[p.len() - 2].label, "Desktop");
     }
 
     #[test]

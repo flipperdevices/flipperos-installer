@@ -88,7 +88,7 @@ fn main() {
     ui.set_installing(false);
     ui.set_progress(0.0);
     ui.set_can_install(true);
-    ui.set_status_text("verifying Minimal (full): 40%…".into());
+    ui.set_status_text("verifying Minimal: 40%…".into());
 
     // The five summary rows, as core::menu::root_level builds them.
     let summary: [Row; 5] = [
@@ -128,10 +128,10 @@ fn main() {
         "staging 6 artifact(s), 1.1 GiB, into /run/flipperos-cache".into(),
     ];
     for pct in (10..=100).step_by(10) {
-        log.push(format!("Minimal (full): {pct}% of 844.2 MiB"));
+        log.push(format!("Minimal: {pct}% of 844.2 MiB"));
     }
-    log.push("Minimal (full): sha256 ok".into());
-    log.push("verifying Desktop (incremental): 40%…".into());
+    log.push("Minimal: sha256 ok".into());
+    log.push("verifying Desktop: 40%…".into());
     ui.set_log_run(1);
     ui.set_log_text(log.join("\n").into());
     ui.set_installing(true);
@@ -142,7 +142,7 @@ fn main() {
 
     // Scrolled back by hand: it stays there as lines arrive.
     ui.invoke_scroll_lines(-6);
-    log.push("Desktop (incremental): sha256 ok".into());
+    log.push("Desktop: sha256 ok".into());
     ui.set_log_text(log.join("\n").into());
     shoot(&window, "02c-install-log-scrolled");
     ui.invoke_scroll_lines(100);
@@ -183,7 +183,7 @@ fn main() {
     ui.set_busy(false);
     ui.set_can_install(true);
     ui.set_progress(0.0);
-    ui.set_status_text("verifying Minimal (full): 40%…".into());
+    ui.set_status_text("verifying Minimal: 40%…".into());
 
     // The source picker: channels, local bundles, and the legacy custom flow.
     // The bullet marks where the current selection came from.
