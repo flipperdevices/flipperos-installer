@@ -111,7 +111,7 @@ optional = true
 # Pinned by revision rather than branch: this binary ships in an initramfs and
 # has to rebuild identically from the tag.
 [dependencies.flipper-ui]
-git = "https://github.com/flipperdevices/flipctl-slint"
+git = "https://github.com/flipperdevices/flipctl"
 rev = "1523bb93a5121f9d48aa3c60eec140089ee195c4"
 default-features = false
 features = ["device", "slint"]

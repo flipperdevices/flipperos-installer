@@ -125,7 +125,7 @@ the pure-Rust `skrifa`.
 Getting there took saying no to two things. Slint's LinuxKMS backend is not
 used, because its `libinput`, `libudev` and `libxkbcommon` dependencies are not
 optional — we take the software renderer on its own and drive DRM and evdev
-through [`flipper-ui`](https://github.com/flipperdevices/flipctl-slint), shared
+through [`flipper-ui`](https://github.com/flipperdevices/flipctl), shared
 with flipctl and the Falcon boot menu. And `libfontconfig` (which drags in
 freetype, expat, png, brotli and bz2) is switched from link-time to `dlopen` by
 a direct dependency on `i-slint-common` with its `fontconfig-dlopen` feature;
