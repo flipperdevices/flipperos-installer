@@ -532,6 +532,11 @@ fn status(s: &AppState) -> serde_json::Value {
             "removable": d.removable,
         })).collect::<Vec<_>>(),
         "target": s.selection.target_device,
+        // Whether the UFS device does not match the Flipper scheme, so that
+        // `/install` takes a bundle for it only with `ufs=reprovision`. Read
+        // from the probe itself rather than through the selected target: a
+        // factory-blank device has no block node to be selected.
+        "ufs_needs_reprovision": s.ufs.as_ref().is_some_and(|st| !st.is_provisioned()),
         "bundle": s.bundle.as_ref().map(|b| json!({
             "name": b.name,
             "version": b.version,
@@ -932,6 +937,27 @@ mod tests {
         assert_eq!(status_line(&s), "status: failed: disk on fire\n");
         s.phase = Phase::Done;
         assert_eq!(status_line(&s), "status: done\n");
+    }
+
+    #[test]
+    fn says_when_the_ufs_device_needs_reprovisioning() {
+        use crate::core::provision;
+
+        // Nothing known about it yet: an upload finds out for itself.
+        let mut s = AppState::default();
+        assert_eq!(status(&s)["ufs_needs_reprovision"], false);
+
+        s.ufs = Some(provision::Status::foresee_for_test("/dev/sda", true));
+        assert_eq!(status(&s)["ufs_needs_reprovision"], false);
+        s.ufs = Some(provision::Status::foresee_for_test("/dev/sda", false));
+        assert_eq!(status(&s)["ufs_needs_reprovision"], true);
+
+        // A factory-blank device, with no block node to be the selected target.
+        let mut blank = provision::Status::foresee_for_test("/dev/sda", false);
+        blank.target = provision::Target::blank_for_test();
+        s.ufs = Some(blank);
+        assert!(s.selection.target_device.is_none());
+        assert_eq!(status(&s)["ufs_needs_reprovision"], true);
     }
 
     #[test]
