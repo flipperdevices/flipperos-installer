@@ -433,7 +433,8 @@ INSTALLING OVER USB (the web frontend, on by default):\n\
     --web-allow-origin <ORIGIN>\n\
                           Let pages from this origin use the installer's API\n\
                           from their own site (repeatable; localhost pages\n\
-                          always may), e.g. https://example.com\n\
+                          and https://flipperdevices.github.io always may),\n\
+                          e.g. https://example.com\n\
 \n\
 OPTIONS:\n\
     --server <URL>     Image server base URL (custom development builds)\n\
