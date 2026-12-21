@@ -8,6 +8,7 @@
 //! exposed beyond the link, so there is no keep-alive, no TLS and no
 //! compression to get wrong.
 
+use std::cell::RefCell;
 use std::io::{self, BufRead, Read, Write};
 
 /// Longest request line plus headers accepted.
@@ -273,8 +274,10 @@ pub fn reason(status: u16) -> &'static str {
     match status {
         100 => "Continue",
         200 => "OK",
+        204 => "No Content",
         303 => "See Other",
         400 => "Bad Request",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
         409 => "Conflict",
@@ -291,11 +294,30 @@ pub fn reason(status: u16) -> &'static str {
     }
 }
 
+thread_local! {
+    /// Headers every response on this thread carries, on top of its own.
+    static CONNECTION_HEADERS: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Add `headers` to every response this thread sends until the next call.
+///
+/// Each connection is served on a thread of its own and carries one request,
+/// so this is how a header that depends on the request — the CORS ones —
+/// reaches every response to it, the errors from deep in an upload included.
+pub fn set_connection_headers(headers: Vec<(String, String)>) {
+    CONNECTION_HEADERS.with(|h| *h.borrow_mut() = headers);
+}
+
 fn head<W: Write>(w: &mut W, status: u16, headers: &[(&str, &str)]) -> io::Result<()> {
     let mut out = format!("HTTP/1.1 {status} {}\r\n", reason(status));
     for (k, v) in headers {
         out.push_str(&format!("{k}: {v}\r\n"));
     }
+    CONNECTION_HEADERS.with(|h| {
+        for (k, v) in h.borrow().iter() {
+            out.push_str(&format!("{k}: {v}\r\n"));
+        }
+    });
     out.push_str("Connection: close\r\nCache-Control: no-store\r\n\r\n");
     w.write_all(out.as_bytes())
 }
@@ -313,6 +335,12 @@ pub fn respond<W: Write>(
     headers.extend_from_slice(extra);
     head(w, status, &headers)?;
     w.write_all(body)?;
+    w.flush()
+}
+
+/// Send a `204 No Content`, which has neither a body nor a length.
+pub fn no_content<W: Write>(w: &mut W, extra: &[(&str, &str)]) -> io::Result<()> {
+    head(w, 204, extra)?;
     w.flush()
 }
 
