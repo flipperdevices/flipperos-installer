@@ -284,6 +284,15 @@ curl -F target=/dev/sda -F profiles=Desktop,Router -F ufs=reprovision \
 | `GET /status` | JSON: the installer's `version` and the commit it was built from (`revision`, `null` when unknown), phase, progress, board, MCU, devices, selection, `log_seq`, `can_reboot`, and `can_upload`, which says whether `/install` would take a bundle now — the thing to wait for before sending one. (`can_install` answers for the device's own menus, which also need a bundle selected there, so it stays false on an installer that found none of its own.) |
 | `POST /reboot` | Reboot into the installed system, once a real install is done. |
 
+A page from another site can use the same API if its origin is allowed:
+`localhost`, `127.0.0.1` and `[::1]` on any port always are, and
+`--web-allow-origin <ORIGIN>` (repeatable) adds more. Responses to it carry the
+CORS headers, errors and the `/install` log included, and every path answers the
+`OPTIONS` preflight a browser sends before an upload. Anything but a `GET` or
+`HEAD` from any other origin gets a `403`, so a site that happens to be open
+cannot start an install. Requests without an `Origin` header, such as curl's, are
+not affected.
+
 The kernel booting the installer needs the configfs NCM gadget built in
 (`CONFIG_USB_CONFIGFS`, `CONFIG_USB_LIBCOMPOSITE`, `CONFIG_USB_F_NCM`,
 `CONFIG_USB_CONFIGFS_NCM`), as the initramfs carries no modules. Without it,

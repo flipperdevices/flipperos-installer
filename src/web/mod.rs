@@ -14,6 +14,10 @@
 //! | `GET /status` | the installer's state, as JSON |
 //! | `POST /reboot` | reboot into the installed system |
 //!
+//! Every path also answers an `OPTIONS` preflight, so a recovery page served
+//! from another origin can use the same API; see [`cors`] for which origins
+//! may.
+//!
 //! A browser (which asks for `text/html`) gets pages; anything else gets plain
 //! text or JSON from the very same paths, so a client app needs to know no more
 //! than the form's field names. Pages work without scripts; `app.js` adds an
@@ -23,6 +27,7 @@
 //! [`Controller`]: an install started here shows on the device's screen and
 //! the serial console, and one started there shows here.
 
+pub mod cors;
 pub mod http;
 mod hub;
 mod multipart;
@@ -33,7 +38,7 @@ use std::io::{self, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -60,6 +65,10 @@ const IO_TIMEOUT: Duration = Duration::from_secs(60);
 /// How often an idle log stream checks that its client is still there.
 const HANGUP_CHECK: Duration = Duration::from_secs(5);
 
+/// Origins whose first refused request is logged. A page that keeps trying,
+/// or many pages, would otherwise fill the device's screen.
+const REFUSALS_LOGGED: usize = 16;
+
 /// Where and how to serve.
 #[derive(Clone, Debug)]
 pub struct Settings {
@@ -70,6 +79,9 @@ pub struct Settings {
     pub udc: Option<String>,
     /// The USB link's addressing.
     pub subnet: Subnet,
+    /// Origins, besides loopback ones, whose pages may use the API from
+    /// another site; see [`cors`].
+    pub allow_origins: Vec<String>,
 }
 
 impl Default for Settings {
@@ -78,6 +90,7 @@ impl Default for Settings {
             listen: None,
             udc: None,
             subnet: Subnet::DEFAULT,
+            allow_origins: Vec::new(),
         }
     }
 }
@@ -86,6 +99,9 @@ impl Default for Settings {
 struct Ctx {
     ctrl: Arc<Controller>,
     hub: Arc<Hub>,
+    allow_origins: Vec<String>,
+    /// Origins refused so far, each logged once; see [`REFUSALS_LOGGED`].
+    refused: Mutex<Vec<String>>,
     active: AtomicUsize,
     stop: AtomicBool,
 }
@@ -132,6 +148,8 @@ pub fn start(ctrl: &Arc<Controller>, settings: Settings) -> Result<Running, Stri
     let ctx = Arc::new(Ctx {
         ctrl: Arc::clone(ctrl),
         hub: Hub::new(ctrl),
+        allow_origins: settings.allow_origins,
+        refused: Mutex::new(Vec::new()),
         active: AtomicUsize::new(0),
         stop: AtomicBool::new(false),
     });
@@ -198,8 +216,109 @@ fn serve(ctx: &Ctx, stream: TcpStream) {
             return;
         }
     };
+    let verdict = cors::judge(req.header("origin"), req.header("host"), &ctx.allow_origins);
+    if let cors::Verdict::Allowed(origin) = &verdict {
+        http::set_connection_headers(vec![
+            ("Access-Control-Allow-Origin".to_string(), origin.clone()),
+            ("Vary".to_string(), "Origin".to_string()),
+        ]);
+    } else if !matches!(verdict, cors::Verdict::NoOrigin) {
+        http::set_connection_headers(vec![("Vary".to_string(), "Origin".to_string())]);
+    }
     // Write errors mean the client left; there is nobody to tell.
-    let _ = route(ctx, &req, &mut reader, &mut w);
+    let _ = if req.method == "OPTIONS" {
+        preflight(&req, &verdict, &mut w)
+    } else if let (cors::Verdict::Refused(origin), false) =
+        (&verdict, matches!(req.method.as_str(), "GET" | "HEAD"))
+    {
+        // A page may navigate here or read nothing; it may not change
+        // anything. The browser would hide the answer from the page anyway;
+        // refusing keeps the request itself from doing anything.
+        if first_refusal(ctx, origin) {
+            ctx.ctrl.log(format!(
+                "web: refused {} {} from {origin}",
+                req.method, req.path
+            ));
+        }
+        // Read a small body so closing does not reset the connection under
+        // the answer; a large one is cut off, which is what it deserves. A
+        // client waiting for the go-ahead has sent none.
+        if !req.expects_continue() {
+            let _ = io::copy(
+                &mut http::body(&req, &mut reader).take(64 * 1024),
+                &mut io::sink(),
+            );
+        }
+        plain(
+            &mut w,
+            403,
+            &format!("error: pages from {origin} may not use this installer\n"),
+        )
+    } else {
+        route(ctx, &req, &mut reader, &mut w)
+    };
+    http::set_connection_headers(Vec::new());
+}
+
+/// Whether `origin` is refused for the first time, and so worth a line in the
+/// log. Past [`REFUSALS_LOGGED`] origins, none is.
+fn first_refusal(ctx: &Ctx, origin: &str) -> bool {
+    let mut seen = ctx.refused.lock().unwrap();
+    if seen.len() >= REFUSALS_LOGGED || seen.iter().any(|o| o == origin) {
+        return false;
+    }
+    seen.push(origin.to_string());
+    true
+}
+
+/// The methods each path answers, for `Allow` and preflights.
+fn methods(path: &str) -> Option<&'static str> {
+    match path {
+        "/" | "/style.css" | "/app.js" | "/log" | "/status" => Some("GET"),
+        "/install" => Some("POST, PUT"),
+        "/reboot" => Some("POST"),
+        _ => None,
+    }
+}
+
+/// `OPTIONS`: what a path allows, and, for a browser's CORS preflight, whether
+/// the page asking may send the request it is about to.
+fn preflight(req: &http::Request, verdict: &cors::Verdict, w: &mut TcpStream) -> io::Result<()> {
+    let Some(allow) = methods(&req.path) else {
+        return plain(
+            w,
+            404,
+            &format!("error: there is nothing at {}\n", req.path),
+        );
+    };
+    if let cors::Verdict::Refused(origin) = verdict {
+        return plain(
+            w,
+            403,
+            &format!("error: pages from {origin} may not use this installer\n"),
+        );
+    }
+    let mut extra = vec![("Allow", allow)];
+    if matches!(verdict, cors::Verdict::Allowed(_)) {
+        extra.extend([
+            ("Access-Control-Allow-Methods", allow),
+            // The only header a script sets that is not safe by default: a
+            // bundle goes up as application/zstd or similar.
+            ("Access-Control-Allow-Headers", "Content-Type"),
+            ("Access-Control-Max-Age", "600"),
+        ]);
+        // The preflight of Chrome's Private Network Access, which asked before
+        // a public page reached a device on the local network. Chrome now asks
+        // the user instead (Local Network Access), but an older one may still
+        // send this.
+        if req
+            .header("access-control-request-private-network")
+            .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+        {
+            extra.push(("Access-Control-Allow-Private-Network", "true"));
+        }
+    }
+    http::no_content(w, &extra)
 }
 
 fn route(
@@ -237,12 +356,7 @@ fn route(
         }
         ("POST", "/reboot") => reboot(ctx, req, reader, w),
         (_, path) => {
-            let allow = match path {
-                "/" | "/style.css" | "/app.js" | "/log" | "/status" => Some("GET"),
-                "/install" => Some("POST, PUT"),
-                "/reboot" => Some("POST"),
-                _ => None,
-            };
+            let allow = methods(path);
             let (status, msg) = match allow {
                 Some(_) => (405, format!("{} is not allowed here", req.method)),
                 None => (404, format!("there is nothing at {path}")),
@@ -681,6 +795,124 @@ mod tests {
         let response = exchange(addr, "GET /install HTTP/1.1\r\n\r\n", b"");
         assert!(response.starts_with("HTTP/1.1 405 "), "{response}");
         assert!(response.contains("\r\nAllow: POST, PUT\r\n"));
+    }
+
+    #[test]
+    fn answers_pages_from_other_origins() {
+        let (ctrl, addr) = server("flipperos-web-cors");
+
+        // A localhost page's preflight for an upload is let through.
+        let response = exchange(
+            addr,
+            "OPTIONS /install HTTP/1.1\r\nHost: 192.168.241.1\r\n\
+             Origin: http://localhost:8765\r\nAccess-Control-Request-Method: PUT\r\n\
+             Access-Control-Request-Headers: content-type\r\n\
+             Access-Control-Request-Private-Network: true\r\n\r\n",
+            b"",
+        );
+        assert!(response.starts_with("HTTP/1.1 204 "), "{response}");
+        for h in [
+            "Access-Control-Allow-Origin: http://localhost:8765",
+            "Access-Control-Allow-Methods: POST, PUT",
+            "Access-Control-Allow-Headers: Content-Type",
+            "Access-Control-Allow-Private-Network: true",
+            "Vary: Origin",
+        ] {
+            assert!(
+                response.contains(&format!("\r\n{h}\r\n")),
+                "{h}\n{response}"
+            );
+        }
+        assert!(!response.contains("Content-Length"), "{response}");
+
+        // Its reads, and the errors it gets, name it too.
+        let response = exchange(
+            addr,
+            "GET /status HTTP/1.1\r\nOrigin: http://localhost:8765\r\n\r\n",
+            b"",
+        );
+        assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+        assert!(response.contains("\r\nAccess-Control-Allow-Origin: http://localhost:8765\r\n"));
+        let response = exchange(
+            addr,
+            "PUT /install?target=/dev/nope HTTP/1.1\r\nOrigin: http://localhost:8765\r\n\
+             Content-Length: 0\r\n\r\n",
+            b"",
+        );
+        assert!(response.starts_with("HTTP/1.1 400 "), "{response}");
+        assert!(response.contains("\r\nAccess-Control-Allow-Origin: http://localhost:8765\r\n"));
+
+        // Any other site is refused, and nothing it sends is acted on.
+        let response = exchange(
+            addr,
+            "OPTIONS /install HTTP/1.1\r\nOrigin: https://evil.example\r\n\
+             Access-Control-Request-Method: PUT\r\n\r\n",
+            b"",
+        );
+        assert!(response.starts_with("HTTP/1.1 403 "), "{response}");
+        assert!(!response.contains("Access-Control-Allow-Origin"));
+        let body = bundle(true);
+        let response = exchange(
+            addr,
+            &format!(
+                "PUT /install?target=/dev/fake-emmc&profiles=none HTTP/1.1\r\n\
+                 Origin: https://evil.example\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            ),
+            &body,
+        );
+        assert!(response.starts_with("HTTP/1.1 403 "), "{response}");
+        assert_eq!(ctrl.snapshot().phase, Phase::Ready);
+        let response = exchange(
+            addr,
+            "GET /status HTTP/1.1\r\nOrigin: https://evil.example\r\n\r\n",
+            b"",
+        );
+        assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+        assert!(!response.contains("Access-Control-Allow-Origin"));
+
+        // The installer's own form still posts, from its own origin.
+        let response = exchange(
+            addr,
+            "PUT /install?target=/dev/nope HTTP/1.1\r\nHost: 192.168.241.1\r\n\
+             Origin: http://192.168.241.1\r\nContent-Length: 0\r\n\r\n",
+            b"",
+        );
+        assert!(response.starts_with("HTTP/1.1 400 "), "{response}");
+        assert!(!response.contains("Access-Control-Allow-Origin"));
+
+        // A site rebound to the installer's address sends its own name as the
+        // host, and does not pass for the installer's page.
+        let response = exchange(
+            addr,
+            "PUT /install?target=/dev/nope HTTP/1.1\r\nHost: rebound.example\r\n\
+             Origin: http://rebound.example\r\nContent-Length: 0\r\n\r\n",
+            b"",
+        );
+        assert!(response.starts_with("HTTP/1.1 403 "), "{response}");
+
+        // Each refused origin is logged once, however often it tries.
+        let response = exchange(
+            addr,
+            "POST /reboot HTTP/1.1\r\nOrigin: https://evil.example\r\n\
+             Content-Length: 0\r\n\r\n",
+            b"",
+        );
+        assert!(response.starts_with("HTTP/1.1 403 "), "{response}");
+        let log = ctrl.snapshot().log;
+        let refusals = |origin: &str| {
+            log.iter()
+                .filter(|l| l.starts_with("web: refused ") && l.ends_with(origin))
+                .count()
+        };
+        assert_eq!(refusals("from https://evil.example"), 1, "{log:#?}");
+        assert_eq!(refusals("from http://rebound.example"), 1, "{log:#?}");
+
+        // A plain client with no Origin sees what it always did.
+        let response = exchange(addr, "OPTIONS /install HTTP/1.1\r\n\r\n", b"");
+        assert!(response.starts_with("HTTP/1.1 204 "), "{response}");
+        assert!(response.contains("\r\nAllow: POST, PUT\r\n"));
+        assert!(!response.contains("Access-Control"));
     }
 
     #[test]

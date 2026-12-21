@@ -351,6 +351,17 @@ fn parse_args() -> Result<Option<Args>, String> {
                 web.get_or_insert_with(Default::default).listen = Some(addr);
             }
             #[cfg(feature = "web")]
+            "--web-allow-origin" => {
+                let origin = iter
+                    .next()
+                    .ok_or("--web-allow-origin requires an origin, like https://example.com")?;
+                let origin = flipperos_installer::web::cors::parse_origin(&origin)
+                    .map_err(|e| format!("--web-allow-origin: {e}"))?;
+                web.get_or_insert_with(Default::default)
+                    .allow_origins
+                    .push(origin);
+            }
+            #[cfg(feature = "web")]
             "--usb-udc" => {
                 web.get_or_insert_with(Default::default).udc =
                     Some(iter.next().ok_or("--usb-udc requires a controller name")?);
@@ -419,6 +430,10 @@ INSTALLING OVER USB (the web frontend, on by default):\n\
                           only one, e.g. 23000000.usb)\n\
     --web-listen <A:P>    Serve on this address instead, and leave the USB port\n\
                           alone (Ethernet, or a development host)\n\
+    --web-allow-origin <ORIGIN>\n\
+                          Let pages from this origin use the installer's API\n\
+                          from their own site (repeatable; localhost pages\n\
+                          always may), e.g. https://example.com\n\
 \n\
 OPTIONS:\n\
     --server <URL>     Image server base URL (custom development builds)\n\
