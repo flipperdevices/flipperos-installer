@@ -9,11 +9,17 @@
 //! origin, and sends a `PUT` with a bundle only after an `OPTIONS` preflight
 //! says it may.
 //!
-//! Allowed: the installer's own origin, loopback origins (`localhost`,
-//! `127.0.0.1`, `[::1]`, any port), and every origin given with
-//! `--web-allow-origin`. A request from any other origin that would change
-//! something is refused outright rather than only hidden from the page, so a
-//! site the user happens to have open cannot start an install.
+//! Allowed: the installer's own origin, the hosted recovery page
+//! ([`RECOVERY_ORIGIN`]), loopback origins (`localhost`, `127.0.0.1`, `[::1]`,
+//! any port), and every origin given with `--web-allow-origin`. A request from
+//! any other origin that would change something is refused outright rather than
+//! only hidden from the page, so a site the user happens to have open cannot
+//! start an install.
+
+/// The origin of Flipper One Web Recovery, which uploads the installer in
+/// maskrom mode and then sends it a bundle:
+/// <https://flipperdevices.github.io/flipperone-web-recovery/>.
+pub const RECOVERY_ORIGIN: &str = "https://flipperdevices.github.io";
 
 /// The origin a request came from, if the browser said, and whether it may
 /// read responses and send changes.
@@ -46,7 +52,7 @@ pub fn judge(origin: Option<&str>, host: Option<&str>, extra: &[String]) -> Verd
             return Verdict::SameOrigin;
         }
     }
-    if is_loopback(&norm) || extra.iter().any(|e| normalize(e) == norm) {
+    if is_loopback(&norm) || norm == RECOVERY_ORIGIN || extra.iter().any(|e| normalize(e) == norm) {
         Verdict::Allowed(origin.to_string())
     } else {
         Verdict::Refused(origin.to_string())
@@ -147,6 +153,7 @@ mod tests {
             "https://[::1]:8443",
             "https://recovery.example.com",
             "https://Recovery.Example.com/",
+            "https://flipperdevices.github.io",
         ] {
             assert!(
                 matches!(j(Some(ok), Some("192.168.241.1")), Verdict::Allowed(_)),
@@ -159,6 +166,8 @@ mod tests {
             "http://127.0.0.1.evil.example",
             "http://localhost:80x",
             "http://recovery.example.com",
+            "http://flipperdevices.github.io",
+            "https://evil.github.io",
             "null",
         ] {
             let v = j(Some(bad), Some("192.168.241.1"));
