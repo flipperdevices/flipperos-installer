@@ -32,40 +32,44 @@ It can:
 
 ## Architecture
 
-Both frontends are thin views over a single shared installer state:
+All three frontends are thin views over a single shared installer state:
 
 ```
-                      ┌──────────────────────────────┐
-   serial console ───>│ TUI (cursive / crossterm)    │
-                      └───────┬──────────────┬───────┘
-                              │              ^
-                              │ actions      │ snapshots
-                              v              │
-                      ┌───────┴──────────────┴───────┐
-                      │ Controller                   │
-                      │ owns AppState — the single   │
-                      │ source of truth              │
-                      └───────┬──────────────┬───────┘
-                              ^              │
-                              │ actions      │ snapshots
-                              │              v
-   on-device          ┌───────┴──────────────┴───────┐
-   buttons ──────────>│ GUI (slint / drm-kms)        │
-                      └──────────────────────────────┘
+                    ┌──────────────────────────┐            ┌────────────────────┐
+                    │ TUI                      │  actions   │                    │
+ serial console ───>│ cursive / crossterm      ├───────────>│                    │
+                    │                          │<───────────┤                    │
+                    └──────────────────────────┘ snapshots  │                    │
+                    ┌──────────────────────────┐            │ Controller         │
+                    │ GUI                      │  actions   │                    │
+ on-device ────────>│ slint / drm-kms          ├───────────>│ owns AppState —    │
+ buttons            │                          │<───────────┤ the single source  │
+                    └──────────────────────────┘ snapshots  │ of truth           │
+                    ┌──────────────────────────┐            │                    │
+ browser or ───────>│ Web                      │  actions   │                    │
+ script, over       │ HTTP server: install     ├───────────>│                    │
+ USB (NCM)          │ page and API             │<───────────┤                    │
+                    └──────────────────────────┘ snapshots  └────────────────────┘
 ```
 
-Both frontends render the *same* menu tree, built once in
+Whatever one frontend does shows on the others: an install started from a
+browser appears on the device's screen and the serial console, and one started
+there can be followed from the browser.
+
+The TUI and GUI render the *same* menu tree, built once in
 [`core::menu`](src/core/menu.rs); only the current position in that tree is
 per-frontend, so the two can sit on different screens while sharing every
-selection.
+selection. The web frontend has no menus: one `/install` request carries the
+target, the profiles and the update bundle together (see
+[Installing over USB](#installing-over-usb)).
 
 - [`core::model`](src/core/model.rs) — plain data model (`AppState`, devices,
   images, snapshots, bundles).
 - [`core::controller`](src/core/controller.rs) — owns `AppState`, applies all
   mutations, and broadcasts immutable snapshots to every subscribed frontend so
-  the TUI and GUI mirror each other live.
+  they mirror each other live.
 - [`core::menu`](src/core/menu.rs) — the menu tree: what each screen contains,
-  built once and rendered by both frontends. Only the *position* in the tree is
+  built once and rendered by the TUI and GUI. Only the *position* in the tree is
   per-frontend.
 - [`core::board`](src/core/board.rs) / [`core::storage`](src/core/storage.rs) /
   [`core::removable`](src/core/removable.rs) — discovery.
@@ -81,9 +85,13 @@ selection.
 - [`core::install`](src/core/install.rs) — the destructive install pipeline
   (honours `--dry-run`).
 - [`tui`](src/tui/mod.rs) / [`gui`](src/gui/mod.rs) — the two menu frontends.
-- [`web`](src/web/mod.rs) — a third frontend for a host on the other end of a
-  USB cable, with no menus of its own: it takes a whole installation request at
-  once. [`net`](src/net/mod.rs) brings up the link it is served on.
+- [`web`](src/web/mod.rs) — the web frontend: a small HTTP server with the
+  install page, the activity log and the [API](#the-http-api).
+  [`web::upload`](src/web/upload.rs) unpacks and checks a bundle as it arrives,
+  and [`web::cors`](src/web/cors.rs) decides which pages from other sites may use
+  the API.
+- [`net`](src/net/mod.rs) — the USB link the web frontend is served on: the NCM
+  gadget, the board's address and a DHCP server for the host.
 
 ## Building
 
