@@ -15,7 +15,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crate::core::menu::LoadRequest;
 use crate::core::model::*;
-use crate::core::{board, bundle, catalog, connectivity, install, mcu, provision, removable, ufs};
+use crate::core::{
+    board, bundle, catalog, connectivity, disk, install, mcu, provision, removable, ufs,
+};
 
 /// Runtime configuration for the installer.
 #[derive(Clone, Debug)]
@@ -109,6 +111,12 @@ type ExitHook = Box<dyn Fn() + Send + 'static>;
 type UfsProbe =
     Box<dyn Fn(&str, &provision::Scheme, &str) -> Result<provision::Status, String> + Send + Sync>;
 
+/// Erases one whole storage device, confirmed by the operator or by an explicit
+/// API request. The real [`DiskWiper`] is [`disk::erase`]; tests that have no
+/// device to wipe substitute a stand-in.
+type DiskWiper =
+    Box<dyn Fn(&Config, &Controller, &StorageDevice) -> Result<(), String> + Send + Sync>;
+
 /// The real [`UfsProbe`]: the device's descriptors over its BSG endpoint.
 fn probe_disk(
     disk: &str,
@@ -147,6 +155,9 @@ pub struct Controller {
     /// [`probe_disk`] outside tests, which have no device to read and drive the
     /// install's UFS gate through a stand-in instead.
     ufs_probe: UfsProbe,
+    /// Erases a storage device once its erase was confirmed. Always
+    /// [`disk::erase`] outside tests.
+    disk_wiper: DiskWiper,
     /// Whether [`Self::refresh_sources`] is running, so the watcher retrying
     /// the update index and an operator's Refresh never run it twice at once.
     refreshing: AtomicBool,
@@ -235,6 +246,7 @@ impl Controller {
             searching: AtomicBool::new(false),
             unpacked: Mutex::new(HashMap::new()),
             ufs_probe: Box::new(probe_disk),
+            disk_wiper: Box::new(disk::erase),
             refreshing: AtomicBool::new(false),
             excluded_links: Mutex::new(Vec::new()),
         })
@@ -260,6 +272,20 @@ impl Controller {
     ) -> Arc<Self> {
         let mut ctrl = Arc::into_inner(Self::new(config)).expect("not shared yet");
         ctrl.ufs_probe = Box::new(probe);
+        Arc::new(ctrl)
+    }
+
+    /// A controller whose disk erasure runs `wiper` instead of `blkdiscard`.
+    #[cfg(test)]
+    pub(crate) fn with_disk_wiper(
+        config: Config,
+        wiper: impl Fn(&Config, &Controller, &StorageDevice) -> Result<(), String>
+            + Send
+            + Sync
+            + 'static,
+    ) -> Arc<Self> {
+        let mut ctrl = Arc::into_inner(Self::new(config)).expect("not shared yet");
+        ctrl.disk_wiper = Box::new(wiper);
         Arc::new(ctrl)
     }
 
@@ -672,7 +698,7 @@ impl Controller {
             // has unmounted the media and fixed its selection.
             let quiet = !matches!(
                 self.snapshot().phase,
-                Phase::Installing | Phase::Provisioning | Phase::Receiving
+                Phase::Installing | Phase::Provisioning | Phase::Erasing | Phase::Receiving
             );
 
             let online = now.online();
@@ -1537,6 +1563,7 @@ impl Controller {
                 target,
                 then_install,
             } => self.start_reprovision(target, then_install),
+            PromptKind::EraseDisk { disk } => self.start_erase(disk),
         }
     }
 
@@ -1659,6 +1686,119 @@ impl Controller {
         // to do it again. Re-resolve first: the device may have gained the logical
         // unit this target did not have.
         self.probe_ufs(&target.rediscovered(), Offer::ReportOnly);
+    }
+
+    // --- Disk tools ------------------------------------------------------
+
+    /// Raise the confirmation prompt for erasing `disk`. Nothing is erased
+    /// until the prompt is confirmed; an unknown or non-erasable disk, or a
+    /// busy installer, is logged and raises nothing.
+    pub fn request_erase(self: &Arc<Self>, disk: &str) {
+        let mut refusal = None;
+        self.update(|s| {
+            if s.phase.is_busy() {
+                refusal = Some(format!("the installer is busy ({})", s.phase.label()));
+                return;
+            }
+            match disk::erasable_device(&s.devices, disk) {
+                Ok(device) => {
+                    let prompt = erase_prompt(&device.clone());
+                    s.prompt = Some(prompt);
+                }
+                Err(e) => refusal = Some(e),
+            }
+        });
+        if let Some(e) = refusal {
+            self.log(format!("cannot erase {disk}: {e}"));
+        }
+    }
+
+    /// Run the erase a confirmed prompt asked for, on a worker thread. The
+    /// installer is claimed before the thread starts, so a second confirmation
+    /// or an install cannot slip in between.
+    fn start_erase(self: &Arc<Self>, disk: String) {
+        let device = match self.claim_erase(&disk) {
+            Ok(device) => device,
+            Err(_) => return,
+        };
+        let this = Arc::clone(self);
+        std::thread::spawn(move || {
+            let _ = this.run_erase(device);
+        });
+    }
+
+    /// Erase one of the discovered storage devices (`blkdiscard -f`, or only
+    /// the log in dry-run), on the calling thread.
+    ///
+    /// The device must be one discovery found and the boot ROM can boot from,
+    /// and only its exact node is accepted. The installer is claimed under the
+    /// lock that checks it is free, so two erases cannot run at once. Errors
+    /// are logged and returned; the caller decides how to report them.
+    pub fn erase_disk(self: &Arc<Self>, disk: &str) -> Result<(), String> {
+        let device = self.claim_erase(disk)?;
+        self.run_erase(device)
+    }
+
+    /// Validate `disk` against the discovered devices and take the installer
+    /// for an erase, under one lock.
+    fn claim_erase(self: &Arc<Self>, disk: &str) -> Result<StorageDevice, String> {
+        let device = {
+            let mut state = self.state.lock().unwrap();
+            if state.phase.is_busy() {
+                let e = format!("the installer is busy ({})", state.phase.label());
+                drop(state);
+                self.log(format!("cannot erase {disk}: {e}"));
+                return Err(e);
+            }
+            let device = match disk::erasable_device(&state.devices, disk) {
+                Ok(device) => device.clone(),
+                Err(e) => {
+                    drop(state);
+                    self.log(format!("cannot erase {disk}: {e}"));
+                    return Err(e);
+                }
+            };
+            state.run_log_start = state.log_seq;
+            state.phase = Phase::Erasing;
+            device
+        };
+        self.notify();
+        self.log(format!(
+            "erasing {} ({} {}, {})",
+            device.path,
+            device.kind.as_str(),
+            device.model.trim(),
+            human_bytes(device.size_bytes)
+        ));
+        Ok(device)
+    }
+
+    /// Run the wipe for a claimed erase and settle the phase afterwards.
+    fn run_erase(self: &Arc<Self>, device: StorageDevice) -> Result<(), String> {
+        match (self.disk_wiper)(&self.config, self, &device) {
+            Ok(()) => {
+                if self.config.dry_run {
+                    self.log(format!("dry run: {} was not erased", device.path));
+                } else {
+                    self.log(format!("erased {}", device.path));
+                }
+                self.update(|s| {
+                    if s.phase == Phase::Erasing {
+                        s.phase = Phase::Ready;
+                    }
+                });
+                Ok(())
+            }
+            Err(e) => {
+                self.log(format!("erasing {} failed: {e}", device.path));
+                self.update(|s| {
+                    if s.phase == Phase::Erasing {
+                        s.phase = Phase::Failed(e.clone());
+                    }
+                });
+                Err(e)
+            }
+        }
     }
 
     /// Install from the custom flow's builds as they stand: those picked by
@@ -2097,6 +2237,42 @@ fn reprovision_prompt(status: &provision::Status, then_install: bool) -> Prompt 
         // Both captions have to fit a 48 px soft-button slot on the device's
         // screen, which "Reprovision" overflows. The title and the body say what
         // confirming does; the button only has to say that it does it.
+        confirm: "Confirm".to_string(),
+        cancel: "Cancel".to_string(),
+    }
+}
+
+/// The question asked before a whole disk is erased. Carries the exact device
+/// node in its [`PromptKind`], so confirming cannot act on another disk.
+fn erase_prompt(device: &StorageDevice) -> Prompt {
+    let model = device.model.trim();
+    let what = if model.is_empty() {
+        format!(
+            "{} ({}, {})",
+            device.path,
+            device.kind.as_str(),
+            human_bytes(device.size_bytes)
+        )
+    } else {
+        format!(
+            "{} ({}, {}, {})",
+            device.path,
+            device.kind.as_str(),
+            model,
+            human_bytes(device.size_bytes)
+        )
+    };
+    Prompt {
+        kind: PromptKind::EraseDisk {
+            disk: device.path.clone(),
+        },
+        title: "Erase disk?".to_string(),
+        lines: vec![
+            format!("ALL DATA ON {what} WILL BE PERMANENTLY LOST."),
+            "All partitions and filesystems on it are erased. This cannot be undone.".to_string(),
+        ],
+        // Both captions have to fit a 48 px soft-button slot on the device's
+        // screen; the title and body say what confirming does.
         confirm: "Confirm".to_string(),
         cancel: "Cancel".to_string(),
     }
@@ -2697,5 +2873,165 @@ mod tests {
         // A second press (or one press per frontend) must not re-run teardown.
         ctrl.request_reboot();
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn erasing_asks_first_and_only_the_confirmed_disk_runs() {
+        let wiped = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&wiped);
+        let ctrl = Controller::with_disk_wiper(Config::default(), move |_, _, d| {
+            seen.lock().unwrap().push(d.path.clone());
+            Ok(())
+        });
+        ctrl.update(|s| {
+            s.phase = Phase::Ready;
+            s.devices = vec![
+                fake_device("/dev/fake-emmc", StorageKind::Emmc),
+                fake_device("/dev/fake-sd", StorageKind::SdCard),
+                fake_device("/dev/fake-usb", StorageKind::Usb),
+            ];
+        });
+
+        // Asking raises the prompt and erases nothing.
+        ctrl.request_erase("/dev/fake-sd");
+        let prompt = ctrl.snapshot().prompt.expect("erase prompt");
+        assert_eq!(prompt.title, "Erase disk?");
+        assert_eq!(
+            prompt.kind,
+            PromptKind::EraseDisk {
+                disk: "/dev/fake-sd".into()
+            }
+        );
+        assert!(
+            prompt.lines[0].contains("ALL DATA ON /dev/fake-sd"),
+            "{prompt:?}"
+        );
+        assert!(prompt.lines[0].contains("32.0 GiB"), "{prompt:?}");
+        assert!(wiped.lock().unwrap().is_empty());
+        assert_eq!(ctrl.snapshot().phase, Phase::Ready);
+
+        // Declining changes nothing.
+        ctrl.dismiss_prompt();
+        assert!(ctrl.snapshot().prompt.is_none());
+        assert!(wiped.lock().unwrap().is_empty());
+
+        // Confirming runs the erase for the disk the prompt named.
+        ctrl.request_erase("/dev/fake-sd");
+        ctrl.confirm_prompt();
+        wait_until_idle(&ctrl);
+        assert_eq!(*wiped.lock().unwrap(), ["/dev/fake-sd"]);
+        assert_eq!(ctrl.snapshot().phase, Phase::Ready);
+        assert!(ctrl.snapshot().prompt.is_none());
+        let log = ctrl.snapshot().log;
+        assert!(
+            log.iter()
+                .any(|l| l == "dry run: /dev/fake-sd was not erased"),
+            "{log:#?}"
+        );
+        assert!(
+            log.iter().all(|l| !l.contains("fake-emmc")),
+            "nothing may touch another disk: {log:#?}"
+        );
+    }
+
+    #[test]
+    fn erasing_refuses_unknown_busy_and_non_target_disks() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&calls);
+        let ctrl = Controller::with_disk_wiper(Config::default(), move |_, _, _| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+        ctrl.update(|s| {
+            s.phase = Phase::Ready;
+            s.devices = vec![
+                fake_device("/dev/fake-sd", StorageKind::SdCard),
+                fake_device("/dev/fake-usb", StorageKind::Usb),
+            ];
+        });
+
+        // A path discovery did not list, a partition, a USB stick and an empty
+        // string: no prompt, no erase, and the log says why.
+        for disk in ["/dev/sda", "/dev/fake-sd1", "/dev/fake-usb", ""] {
+            ctrl.request_erase(disk);
+            assert!(ctrl.snapshot().prompt.is_none(), "{disk}");
+            let err = ctrl.erase_disk(disk).unwrap_err();
+            assert!(!err.is_empty(), "{disk}");
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let log = ctrl.snapshot().log.join("\n");
+        assert!(
+            log.contains("is not a storage device this installer found"),
+            "{log}"
+        );
+        assert!(log.contains("cannot be erased"), "{log}");
+        assert_eq!(ctrl.snapshot().phase, Phase::Ready);
+
+        // A busy installer refuses both the prompt and the erase itself.
+        ctrl.update(|s| s.phase = Phase::Installing);
+        ctrl.request_erase("/dev/fake-sd");
+        assert!(ctrl.snapshot().prompt.is_none());
+        let err = ctrl.erase_disk("/dev/fake-sd").unwrap_err();
+        assert!(err.contains("busy"), "{err}");
+        assert_eq!(ctrl.snapshot().phase, Phase::Installing);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn an_erase_failure_is_reported_and_leaves_the_installer_idle() {
+        let ctrl = Controller::with_disk_wiper(Config::default(), |_, _, d| {
+            Err(format!(
+                "{} is in use: /dev/fake-sd1 is mounted at /media",
+                d.path
+            ))
+        });
+        ctrl.update(|s| {
+            s.phase = Phase::Ready;
+            s.devices = vec![fake_device("/dev/fake-sd", StorageKind::SdCard)];
+        });
+        let err = ctrl.erase_disk("/dev/fake-sd").unwrap_err();
+        assert!(err.contains("is in use"), "{err}");
+        let s = ctrl.snapshot();
+        assert!(
+            matches!(s.phase, Phase::Failed(ref e) if e.contains("is in use")),
+            "{:?}",
+            s.phase
+        );
+        assert!(
+            s.log
+                .iter()
+                .any(|l| l.starts_with("erasing /dev/fake-sd failed:")),
+            "{:?}",
+            s.log
+        );
+        // Failed is not busy: the operator can try again or go on to install.
+        assert!(!s.phase.is_busy());
+    }
+
+    #[test]
+    fn a_confirmed_erase_prompt_cannot_act_on_a_disk_that_is_gone() {
+        let ctrl = Controller::new(Config::default());
+        ctrl.update(|s| {
+            s.phase = Phase::Ready;
+            s.prompt = Some(Prompt {
+                kind: PromptKind::EraseDisk {
+                    disk: "/dev/fake-sd".into(),
+                },
+                title: "Erase disk?".into(),
+                lines: vec!["ALL DATA ON /dev/fake-sd WILL BE PERMANENTLY LOST.".into()],
+                confirm: "Confirm".into(),
+                cancel: "Cancel".into(),
+            });
+        });
+        // No devices are known any more, so confirming fails closed.
+        ctrl.confirm_prompt();
+        wait_until_idle(&ctrl);
+        assert!(ctrl.snapshot().prompt.is_none());
+        assert_eq!(ctrl.snapshot().phase, Phase::Ready);
+        assert!(ctrl
+            .snapshot()
+            .log
+            .iter()
+            .any(|l| l.contains("not a storage device this installer found")));
     }
 }

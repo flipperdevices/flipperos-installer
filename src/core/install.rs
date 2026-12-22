@@ -1905,7 +1905,7 @@ fn release_own_mounts(cfg: &Config, ctrl: &Controller) {
 ///
 /// Best-effort: if the disk is still claimed when the deadline passes we log
 /// why and carry on, letting the real tool report the real error.
-fn wait_for_exclusive_access(cfg: &Config, ctrl: &Controller, disk: &str) {
+pub(crate) fn wait_for_exclusive_access(cfg: &Config, ctrl: &Controller, disk: &str) {
     if cfg.dry_run {
         return;
     }
@@ -2046,7 +2046,7 @@ fn wait_for_device(cfg: &Config, ctrl: &Controller, path: &str) -> Result<()> {
 }
 
 /// Run a command, honouring dry-run. On dry-run we only log the command line.
-fn exec(cfg: &Config, ctrl: &Controller, cmd: &mut Command) -> Result<()> {
+pub(crate) fn exec(cfg: &Config, ctrl: &Controller, cmd: &mut Command) -> Result<()> {
     let rendered = render(cmd);
     if cfg.dry_run {
         ctrl.log(format!("[dry-run] {rendered}"));

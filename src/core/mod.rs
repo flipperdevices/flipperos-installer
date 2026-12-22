@@ -6,6 +6,7 @@ pub mod bundle;
 pub mod catalog;
 pub mod connectivity;
 pub mod controller;
+pub mod disk;
 pub mod fetch;
 pub mod install;
 pub mod layout;

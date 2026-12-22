@@ -646,7 +646,7 @@ fn render(siv: &mut Cursive, state: &AppState) {
     // install follows straight on.
     if matches!(
         state.phase,
-        Phase::Receiving | Phase::Installing | Phase::Done | Phase::Failed(_)
+        Phase::Receiving | Phase::Installing | Phase::Erasing | Phase::Done | Phase::Failed(_)
     ) {
         ensure_install_pane(siv);
         siv.call_on_name("inst_bar", |v: &mut TextView| {

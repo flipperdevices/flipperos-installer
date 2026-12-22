@@ -8,6 +8,7 @@
 
 use std::fmt::Write;
 
+use crate::core::disk;
 use crate::core::model::{human_bytes, AppState, Phase};
 use crate::version;
 
@@ -135,7 +136,8 @@ pub fn index(state: &AppState, values: &FormValues, error: Option<&str>, host: &
     }
     let _ = writeln!(
         out,
-        "<dt>Installer</dt><dd>{}</dd><dt>State</dt><dd>{}</dd></dl></section>",
+        "<dt>Installer</dt><dd>{}</dd><dt>State</dt><dd>{}</dd></dl>\
+         <p class=\"hint\"><a href=\"/disks\">Disks, partitions and erase</a></p></section>",
         escape(&version::describe()),
         escape(&state.phase.label())
     );
@@ -232,10 +234,126 @@ pub fn index(state: &AppState, values: &FormValues, error: Option<&str>, host: &
          before the install starts gets a 4xx status and one line <code>error: …</code>. \
          Add <code>ufs=reprovision</code> to rewrite a mismatched UFS device.</p>\n\
          <pre>curl {base}/status            # JSON: can_upload, phase, progress, devices…\n\
+         curl {base}/disks             # JSON: disks, partitions, filesystems\n\
+         curl -X POST '{base}/erase?disk=/dev/sda&amp;confirm=/dev/sda'\n\
          curl '{base}/log?follow=1'      # the log, following a running install\n\
-         curl -X POST {base}/reboot      # once an install is done</pre>\n</details>\n"
+         curl -X POST {base}/reboot      # once an install is done</pre>\n\
+         <p><code>disk</code> names a storage device the installer found and \
+         <code>confirm</code> must name the same disk; only eMMC, SD and UFS \
+         devices are erased.</p></details>\n"
     );
 
+    out.push_str(CLOSE);
+    out
+}
+
+/// The storage page: every disk with its partitions and filesystems, and an
+/// erase form for each device the installer may erase. The form's confirmation
+/// is the device path typed again, which the request handler checks.
+pub fn disks(state: &AppState) -> String {
+    let mut out = open("Disks", state);
+    out.push_str(
+        "<h1>Disks</h1>\n<p class=\"lead\">Storage devices this installer found, \
+         with their partitions and filesystems.</p>\n",
+    );
+    out.push_str(dry_run_callout(state));
+    if state.devices.is_empty() {
+        out.push_str("<section class=\"card\"><p>No storage devices found.</p></section>\n");
+    }
+    let env = disk::Env::default();
+    for d in &state.devices {
+        let _ = write!(
+            out,
+            "<section class=\"card\"><h2>{} <span class=\"hint\">[{}]</span></h2>",
+            escape(&d.path),
+            escape(d.kind.as_str())
+        );
+        match disk::inspect(d, &env) {
+            Ok(info) => {
+                out.push_str("<dl class=\"facts\">");
+                for (text, detail) in info.rows() {
+                    // The partition list below carries these rows.
+                    if text.starts_with("/dev/") || text == "Partitions" {
+                        continue;
+                    }
+                    let _ = write!(
+                        out,
+                        "<dt>{}</dt><dd>{}</dd>",
+                        escape(&text),
+                        escape(&detail)
+                    );
+                }
+                out.push_str("</dl>");
+                if info.partitions.is_empty() {
+                    out.push_str("<p class=\"hint\">No partitions.</p>");
+                } else {
+                    out.push_str("<h3>Partitions</h3><ul>");
+                    for p in &info.partitions {
+                        let fs = match &p.filesystem {
+                            Some(fs) => {
+                                let mut s = escape(fs);
+                                if let Some(label) = &p.label {
+                                    let _ = write!(s, ", label \"{}\"", escape(label));
+                                }
+                                if let Some(mountpoint) = &p.mountpoint {
+                                    let _ = write!(s, ", mounted at {}", escape(mountpoint));
+                                }
+                                s
+                            }
+                            None => "no filesystem".to_string(),
+                        };
+                        let _ = write!(
+                            out,
+                            "<li><code>{}</code> {}: {}</li>",
+                            escape(&p.path),
+                            escape(&human_bytes(p.size_bytes)),
+                            fs
+                        );
+                    }
+                    out.push_str("</ul>");
+                }
+            }
+            Err(e) => {
+                // Discovery knew the device; only the live layout is missing.
+                let _ = write!(
+                    out,
+                    "<dl class=\"facts\"><dt>Model</dt><dd>{}</dd>\
+                     <dt>Size</dt><dd>{}</dd></dl>\
+                     <p class=\"hint\">Details unavailable: {}</p>",
+                    escape(d.model.trim()),
+                    escape(&human_bytes(d.size_bytes)),
+                    escape(&e)
+                );
+            }
+        }
+        if d.boot_rom_capable() {
+            let id = format!(
+                "confirm-{}",
+                d.path.trim_start_matches("/dev/").replace('/', "-")
+            );
+            let _ = write!(
+                out,
+                "<form class=\"erase\" method=\"post\" action=\"/erase\">\
+                 <input type=\"hidden\" name=\"disk\" value=\"{path}\">\
+                 <div class=\"field\"><label class=\"title\" for=\"{id}\">Erase this disk</label>\
+                 <input type=\"text\" id=\"{id}\" name=\"confirm\" value=\"\" \
+                 placeholder=\"{path}\" autocomplete=\"off\" spellcheck=\"false\" required>\
+                 <p class=\"hint\">Erases every partition and filesystem on it. \
+                 Type <code>{path}</code> to confirm.</p></div>\
+                 <div class=\"actions\"><button class=\"pill\" type=\"submit\">Erase disk</button></div>\
+                 </form>",
+                path = escape(&d.path),
+                id = escape(&id),
+            );
+        } else {
+            out.push_str(
+                "<p class=\"hint\">This device cannot be erased here: only eMMC, SD and UFS \
+                 storage can.</p>",
+            );
+        }
+        out.push_str("</section>\n");
+    }
+    out.push_str("<p><a href=\"/\">Back to the installer</a></p>\n");
     out.push_str(CLOSE);
     out
 }
@@ -367,5 +485,29 @@ mod tests {
         let close = log_close(&s);
         assert!(close.contains("Dry run complete"));
         assert!(!close.contains("action=\"/reboot\""));
+    }
+
+    #[test]
+    fn the_disks_page_offers_erase_only_for_erasable_devices() {
+        let mut s = state();
+        s.devices.push(StorageDevice {
+            path: "/dev/sdb".into(),
+            kind: StorageKind::Usb,
+            model: "stick <1>".into(),
+            size_bytes: 8 << 30,
+            removable: true,
+            logical_block_size: 512,
+        });
+        let page = disks(&s);
+        assert!(page.contains("<h1>Disks</h1>"));
+        // Both devices are listed; only the UFS device gets an erase form.
+        assert_eq!(page.matches("action=\"/erase\"").count(), 1, "{page}");
+        assert!(page.contains("value=\"/dev/sda\""));
+        assert!(page.contains("placeholder=\"/dev/sda\""));
+        assert!(page.contains("stick &lt;1&gt;"));
+        assert!(page.contains("only eMMC, SD and UFS"));
+        assert!(page.contains("name=\"confirm\""));
+        assert!(page.contains("placeholder=\"/dev/sda\""));
+        assert!(!page.contains("name=\"confirm\" value=\"/dev/sda\""));
     }
 }
