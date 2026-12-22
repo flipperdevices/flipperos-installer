@@ -744,6 +744,8 @@ pub enum Phase {
     Ready,
     /// Rewriting a UFS target's logical units before an install can start.
     Provisioning,
+    /// Erasing one whole storage device.
+    Erasing,
     /// Receiving an update bundle uploaded over the network. `progress` tracks
     /// the upload; the install that follows it starts from zero.
     Receiving,
@@ -762,6 +764,7 @@ impl Phase {
             Phase::Searching => "looking for bundles…".to_string(),
             Phase::Ready => "ready".to_string(),
             Phase::Provisioning => "provisioning…".to_string(),
+            Phase::Erasing => "erasing…".to_string(),
             Phase::Receiving => "receiving bundle…".to_string(),
             Phase::Installing => "installing…".to_string(),
             Phase::Done => "done".to_string(),
@@ -775,6 +778,7 @@ impl Phase {
             Phase::Discovering
                 | Phase::Searching
                 | Phase::Provisioning
+                | Phase::Erasing
                 | Phase::Receiving
                 | Phase::Installing
         )
@@ -816,6 +820,9 @@ pub enum PromptKind {
         /// rewritten.
         then_install: bool,
     },
+    /// Erase one whole storage device. Carries the exact device node the
+    /// operator was asked about, so confirming cannot act on another disk.
+    EraseDisk { disk: String },
 }
 
 /// The full application state. A clone of this is the "snapshot" broadcast to

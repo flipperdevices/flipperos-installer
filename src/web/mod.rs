@@ -12,6 +12,8 @@
 //! | `POST`/`PUT /install` | upload a bundle and install it, see [`upload`] |
 //! | `GET /log` | the activity log, following a running install |
 //! | `GET /status` | the installer's state, as JSON |
+//! | `GET /disks` | every discovered disk with its partitions and filesystems |
+//! | `POST /erase` | erase one whole storage device, confirmed by naming it twice |
 //! | `POST /reboot` | reboot into the installed system |
 //!
 //! Every path also answers an `OPTIONS` preflight, so a recovery page served
@@ -45,7 +47,7 @@ use std::time::Duration;
 use serde_json::json;
 
 use crate::core::model::{AppState, Phase};
-use crate::core::Controller;
+use crate::core::{disk, Controller};
 use crate::net::{self, Subnet};
 use crate::version;
 
@@ -274,9 +276,9 @@ fn first_refusal(ctx: &Ctx, origin: &str) -> bool {
 /// The methods each path answers, for `Allow` and preflights.
 fn methods(path: &str) -> Option<&'static str> {
     match path {
-        "/" | "/style.css" | "/app.js" | "/log" | "/status" => Some("GET"),
+        "/" | "/style.css" | "/app.js" | "/log" | "/status" | "/disks" => Some("GET"),
         "/install" => Some("POST, PUT"),
-        "/reboot" => Some("POST"),
+        "/reboot" | "/erase" => Some("POST"),
         _ => None,
     }
 }
@@ -354,6 +356,8 @@ fn route(
             let body = status(&ctx.hub.snapshot()).to_string() + "\n";
             http::respond(w, 200, "application/json", body.as_bytes(), &[])
         }
+        ("GET", "/disks") => disks(ctx, req, w),
+        ("POST", "/erase") => erase(ctx, req, reader, w),
         ("POST", "/reboot") => reboot(ctx, req, reader, w),
         (_, path) => {
             let allow = methods(path);
@@ -505,6 +509,7 @@ fn status(s: &AppState) -> serde_json::Value {
         Phase::Searching => "searching",
         Phase::Ready => "ready",
         Phase::Provisioning => "provisioning",
+        Phase::Erasing => "erasing",
         Phase::Receiving => "receiving",
         Phase::Installing => "installing",
         Phase::Done => "done",
@@ -552,6 +557,254 @@ fn status(s: &AppState) -> serde_json::Value {
         "can_install": s.can_install(),
         "can_reboot": s.can_reboot(),
     })
+}
+
+/// `GET /disks`: JSON for a script, a page for a browser.
+fn disks(ctx: &Ctx, req: &http::Request, w: &mut TcpStream) -> io::Result<()> {
+    let state = ctx.hub.snapshot();
+    if req.wants_html() {
+        let page = pages::disks(&state);
+        http::respond(w, 200, HTML, page.as_bytes(), &[])
+    } else {
+        let body = disks_json(&state).to_string() + "\n";
+        http::respond(w, 200, "application/json", body.as_bytes(), &[])
+    }
+}
+
+/// Every discovered disk with its partitions and filesystems, read live.
+///
+/// A disk whose layout cannot be read is still listed with what discovery
+/// knew, and an `error` saying why the extra details are missing.
+fn disks_json(state: &AppState) -> serde_json::Value {
+    let env = disk::Env::default();
+    let disks: Vec<serde_json::Value> = state
+        .devices
+        .iter()
+        .map(|d| match disk::inspect(d, &env) {
+            Ok(info) => json!({
+                "path": info.path,
+                "kind": info.kind.as_str(),
+                "model": info.model.trim(),
+                "vendor": info.vendor,
+                "size_bytes": info.size_bytes,
+                "logical_block_size": info.logical_block_size,
+                "removable": info.removable,
+                "read_only": info.read_only,
+                "erasable": info.kind.boot_rom_capable(),
+                "filesystem": info.filesystem,
+                "label": info.label,
+                "mountpoint": info.mountpoint,
+                "partitions": info.partitions.iter().map(|p| json!({
+                    "path": p.path,
+                    "number": p.number,
+                    "start_bytes": p.start_bytes,
+                    "size_bytes": p.size_bytes,
+                    "filesystem": p.filesystem,
+                    "label": p.label,
+                    "mountpoint": p.mountpoint,
+                })).collect::<Vec<_>>(),
+            }),
+            Err(e) => json!({
+                "path": d.path,
+                "kind": d.kind.as_str(),
+                "model": d.model.trim(),
+                "vendor": null,
+                "size_bytes": d.size_bytes,
+                "logical_block_size": d.logical_block_size,
+                "removable": d.removable,
+                "read_only": null,
+                "erasable": d.boot_rom_capable(),
+                "filesystem": null,
+                "label": null,
+                "mountpoint": null,
+                "partitions": Vec::<serde_json::Value>::new(),
+                "error": e,
+            }),
+        })
+        .collect();
+    json!({ "disks": disks })
+}
+
+/// Longest body accepted by `/erase` (a urlencoded form with two short fields).
+const MAX_ERASE_BODY: u64 = 4096;
+
+/// `POST /erase`: erase one whole storage device.
+///
+/// `disk` names one of the storage devices this installer found, and `confirm`
+/// must name the same disk. That repeated name is the explicit confirmation: a
+/// request that only names a disk erases nothing. Only devices the boot ROM can
+/// boot from (UFS, eMMC, SD) are accepted, never a partition, an arbitrary
+/// path, or a removable USB stick. Settings come from the query string or an
+/// `application/x-www-form-urlencoded` body.
+fn erase(
+    ctx: &Ctx,
+    req: &http::Request,
+    reader: &mut BufReader<TcpStream>,
+    w: &mut TcpStream,
+) -> io::Result<()> {
+    let html = req.wants_html();
+    let state = ctx.hub.snapshot();
+    let params = match erase_params(req, reader) {
+        Ok(params) => params,
+        Err((status, msg)) => return erase_refuse(w, html, &state, status, &msg),
+    };
+    let disk = match unique_param(&params, "disk") {
+        Ok(Some(d)) if !d.is_empty() => d.to_string(),
+        Ok(_) => {
+            return erase_refuse(
+                w,
+                html,
+                &state,
+                400,
+                "name the disk to erase with disk=<path>",
+            )
+        }
+        Err(e) => return erase_refuse(w, html, &state, 400, &e),
+    };
+    let confirm = match unique_param(&params, "confirm") {
+        Ok(Some(c)) if !c.is_empty() => c.to_string(),
+        Ok(_) => {
+            return erase_refuse(
+                w,
+                html,
+                &state,
+                400,
+                &format!("erasing needs an explicit confirmation: send confirm={disk} too"),
+            )
+        }
+        Err(e) => return erase_refuse(w, html, &state, 400, &e),
+    };
+    if confirm != disk {
+        return erase_refuse(
+            w,
+            html,
+            &state,
+            400,
+            &format!("confirmation '{confirm}' does not match disk '{disk}'; send confirm={disk}"),
+        );
+    }
+    if state.phase.is_busy() {
+        return erase_refuse(
+            w,
+            html,
+            &state,
+            409,
+            &format!("the installer is busy ({})", state.phase.label()),
+        );
+    }
+    if let Err(e) = disk::erasable_device(&state.devices, &disk) {
+        return erase_refuse(w, html, &state, 422, &e);
+    }
+    if let Err(e) = ctx.ctrl.erase_disk(&disk) {
+        let status = if e.contains("busy") {
+            409
+        } else if e.contains("is not a storage device this installer found")
+            || e.contains("cannot be erased")
+        {
+            422
+        } else {
+            500
+        };
+        return erase_refuse(w, html, &ctx.hub.snapshot(), status, &e);
+    }
+    let after = ctx.hub.snapshot();
+    let title = if after.dry_run {
+        "Dry run"
+    } else {
+        "Disk erased"
+    };
+    let text = if after.dry_run {
+        format!("Dry run: {disk} was not erased.")
+    } else {
+        format!("{disk} was erased.")
+    };
+    if html {
+        let page = pages::message(&after, title, &text);
+        http::respond(w, 200, HTML, page.as_bytes(), &[])
+    } else if after.dry_run {
+        plain(w, 200, &format!("dry run: {disk} was not erased\n"))
+    } else {
+        plain(w, 200, &format!("erased {disk}\n"))
+    }
+}
+
+/// The settings of an erase request: the query string plus, when present, a
+/// urlencoded form body, so the page's form and a curl command share one shape.
+fn erase_params(
+    req: &http::Request,
+    reader: &mut BufReader<TcpStream>,
+) -> Result<Vec<(String, String)>, (u16, String)> {
+    let mut params = req.query.clone();
+    if !req.has_body() {
+        return Ok(params);
+    }
+    let content_type = req
+        .header("content-type")
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let form = content_type.starts_with("application/x-www-form-urlencoded")
+        || (content_type.is_empty() && req.content_length().is_some());
+    if !form {
+        let _ = io::copy(
+            &mut http::body(req, reader).take(64 * 1024),
+            &mut io::sink(),
+        );
+        return Err((
+            415,
+            "send the settings as a query string or an application/x-www-form-urlencoded \
+             form"
+                .to_string(),
+        ));
+    }
+    if req.content_length().is_some_and(|n| n > MAX_ERASE_BODY) {
+        let _ = io::copy(
+            &mut http::body(req, reader).take(64 * 1024),
+            &mut io::sink(),
+        );
+        return Err((413, "erase request body too large".to_string()));
+    }
+    let mut raw = Vec::new();
+    http::body(req, reader)
+        .take(MAX_ERASE_BODY + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| (400, format!("reading the request body: {e}")))?;
+    if raw.len() as u64 > MAX_ERASE_BODY {
+        return Err((413, "erase request body too large".to_string()));
+    }
+    params.extend(http::parse_query(&String::from_utf8_lossy(&raw)));
+    Ok(params)
+}
+
+/// One parameter value, refusing a name given twice with different values so a
+/// request cannot mean two things at once.
+fn unique_param<'a>(params: &'a [(String, String)], name: &str) -> Result<Option<&'a str>, String> {
+    let mut found: Option<&'a str> = None;
+    for (key, value) in params {
+        if key != name {
+            continue;
+        }
+        let value = value.trim();
+        if found.is_some_and(|prev| prev != value) {
+            return Err(format!("'{name}' was given twice with different values"));
+        }
+        found = Some(value);
+    }
+    Ok(found)
+}
+
+fn erase_refuse(
+    w: &mut TcpStream,
+    html: bool,
+    state: &AppState,
+    status: u16,
+    msg: &str,
+) -> io::Result<()> {
+    if html {
+        let page = pages::message(state, http::reason(status), msg);
+        http::respond(w, status, HTML, page.as_bytes(), &[])
+    } else {
+        plain(w, status, &format!("error: {msg}\n"))
+    }
 }
 
 /// `POST /reboot`
@@ -966,6 +1219,7 @@ mod tests {
             (Phase::Discovering, false),
             (Phase::Searching, true),
             (Phase::Ready, true),
+            (Phase::Erasing, false),
             (Phase::Receiving, false),
             (Phase::Installing, false),
             (Phase::Done, true),
@@ -980,5 +1234,226 @@ mod tests {
             // Nothing selected on the device, so its menus could not install.
             assert_eq!(v["can_install"], false);
         }
+    }
+
+    /// A dry-run installer with one fake eMMC and one fake USB stick, served on
+    /// a free local port, whose disk eraser records the disks it is asked to
+    /// wipe instead of touching a device.
+    fn disk_server(
+        name: &str,
+    ) -> (
+        Arc<Controller>,
+        SocketAddr,
+        Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        let cache = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_dir_all(&cache);
+        let wiped = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&wiped);
+        let ctrl = Controller::with_disk_wiper(
+            Config {
+                automount: false,
+                ufs_check: false,
+                cache_dir: cache.to_string_lossy().into_owned(),
+                ..Config::default()
+            },
+            move |_, _, d| {
+                seen.lock().unwrap().push(d.path.clone());
+                Ok(())
+            },
+        );
+        ctrl.update_for_test(|s| {
+            s.phase = Phase::Ready;
+            s.devices = vec![
+                StorageDevice {
+                    path: "/dev/fake-emmc".into(),
+                    kind: StorageKind::Emmc,
+                    model: "fake".into(),
+                    size_bytes: 32 << 30,
+                    removable: false,
+                    logical_block_size: 512,
+                },
+                StorageDevice {
+                    path: "/dev/fake-usb".into(),
+                    kind: StorageKind::Usb,
+                    model: "stick".into(),
+                    size_bytes: 8 << 30,
+                    removable: true,
+                    logical_block_size: 512,
+                },
+            ];
+        });
+        let running = start(
+            &ctrl,
+            Settings {
+                listen: Some("127.0.0.1:0".parse().unwrap()),
+                ..Settings::default()
+            },
+        )
+        .unwrap();
+        (ctrl, running.addr, wiped)
+    }
+
+    #[test]
+    fn reports_disks_as_json_and_html() {
+        let (_ctrl, addr, _wiped) = disk_server("flipperos-web-disks");
+        let response = exchange(addr, "GET /disks HTTP/1.1\r\nHost: test\r\n\r\n", b"");
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+        let body = response.split_once("\r\n\r\n").unwrap().1;
+        let v: serde_json::Value = serde_json::from_str(body).unwrap();
+        let disks = v["disks"].as_array().unwrap();
+        assert_eq!(disks.len(), 2);
+        assert_eq!(disks[0]["path"], "/dev/fake-emmc");
+        assert_eq!(disks[0]["kind"], "eMMC");
+        assert_eq!(disks[0]["erasable"], true);
+        assert_eq!(disks[1]["path"], "/dev/fake-usb");
+        assert_eq!(disks[1]["erasable"], false);
+        // The host's sysfs does not know the fake devices, and the JSON says so
+        // instead of pretending they have no partitions.
+        assert!(disks[0]["error"].as_str().unwrap().contains("sysfs"), "{v}");
+
+        let response = exchange(
+            addr,
+            "GET /disks HTTP/1.1\r\nHost: test\r\nAccept: text/html\r\n\r\n",
+            b"",
+        );
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+        assert!(response.contains("<h1>Disks</h1>"));
+        assert!(response.contains("/dev/fake-emmc"));
+        assert!(response.contains("action=\"/erase\""));
+        assert!(response.contains("name=\"confirm\""));
+        assert!(response.contains("/dev/fake-usb"));
+        // The USB stick is not erasable, so only the eMMC gets an erase form.
+        assert_eq!(
+            response.matches("action=\"/erase\"").count(),
+            1,
+            "{response}"
+        );
+    }
+
+    #[test]
+    fn erasing_needs_the_disk_to_be_named_as_confirmation() {
+        let (ctrl, addr, wiped) = disk_server("flipperos-web-erase-confirm");
+        // No confirmation at all.
+        let response = exchange(
+            addr,
+            "POST /erase?disk=/dev/fake-emmc HTTP/1.1\r\nHost: test\r\nContent-Length: 0\r\n\r\n",
+            b"",
+        );
+        assert!(response.starts_with("HTTP/1.1 400 "), "{response}");
+        assert!(response.contains("explicit confirmation"), "{response}");
+        // Confirmation for another disk.
+        let response = exchange(
+            addr,
+            "POST /erase?disk=/dev/fake-emmc&confirm=/dev/fake-usb HTTP/1.1\r\nHost: test\r\nContent-Length: 0\r\n\r\n",
+            b"",
+        );
+        assert!(response.starts_with("HTTP/1.1 400 "), "{response}");
+        assert!(response.contains("does not match disk"), "{response}");
+        // No disk named.
+        let response = exchange(
+            addr,
+            "POST /erase?confirm=/dev/fake-emmc HTTP/1.1\r\nHost: test\r\nContent-Length: 0\r\n\r\n",
+            b"",
+        );
+        assert!(response.starts_with("HTTP/1.1 400 "), "{response}");
+        // Two different disks in one request.
+        let response = exchange(
+            addr,
+            "POST /erase?disk=/dev/fake-emmc&confirm=/dev/fake-emmc&disk=/dev/fake-usb HTTP/1.1\r\nHost: test\r\nContent-Length: 0\r\n\r\n",
+            b"",
+        );
+        assert!(response.starts_with("HTTP/1.1 400 "), "{response}");
+        assert!(response.contains("given twice"), "{response}");
+        assert!(
+            wiped.lock().unwrap().is_empty(),
+            "no request got as far as erasing"
+        );
+        assert_eq!(ctrl.snapshot().phase, Phase::Ready);
+    }
+
+    #[test]
+    fn erase_refuses_anything_but_a_discovered_boot_capable_disk() {
+        let (ctrl, addr, wiped) = disk_server("flipperos-web-erase-refuse");
+        // A path discovery never found, even with matching confirmation.
+        let response = exchange(
+            addr,
+            "POST /erase?disk=/dev/sda&confirm=/dev/sda HTTP/1.1\r\nHost: test\r\nContent-Length: 0\r\n\r\n",
+            b"",
+        );
+        assert!(response.starts_with("HTTP/1.1 422 "), "{response}");
+        assert!(
+            response.contains("not a storage device this installer found"),
+            "{response}"
+        );
+        // A discovered USB stick is not a target this tool erases.
+        let response = exchange(
+            addr,
+            "POST /erase?disk=/dev/fake-usb&confirm=/dev/fake-usb HTTP/1.1\r\nHost: test\r\nContent-Length: 0\r\n\r\n",
+            b"",
+        );
+        assert!(response.starts_with("HTTP/1.1 422 "), "{response}");
+        assert!(response.contains("cannot be erased"), "{response}");
+        // A busy installer takes no erase.
+        ctrl.update_for_test(|s| s.phase = Phase::Installing);
+        let response = exchange(
+            addr,
+            "POST /erase?disk=/dev/fake-emmc&confirm=/dev/fake-emmc HTTP/1.1\r\nHost: test\r\nContent-Length: 0\r\n\r\n",
+            b"",
+        );
+        assert!(response.starts_with("HTTP/1.1 409 "), "{response}");
+        assert!(wiped.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_confirmed_erase_runs_on_the_named_disk_only() {
+        let (ctrl, addr, wiped) = disk_server("flipperos-web-erase-ok");
+        // Query string, plain client.
+        let response = exchange(
+            addr,
+            "POST /erase?disk=/dev/fake-emmc&confirm=/dev/fake-emmc HTTP/1.1\r\nHost: test\r\nContent-Length: 0\r\n\r\n",
+            b"",
+        );
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+        assert!(
+            response.ends_with("dry run: /dev/fake-emmc was not erased\n"),
+            "{response}"
+        );
+        assert_eq!(*wiped.lock().unwrap(), ["/dev/fake-emmc"]);
+        assert_eq!(ctrl.snapshot().phase, Phase::Ready);
+        assert!(ctrl
+            .snapshot()
+            .log
+            .iter()
+            .any(|l| l == "dry run: /dev/fake-emmc was not erased"));
+
+        // A browser's urlencoded form post.
+        let body = "disk=%2Fdev%2Ffake-emmc&confirm=%2Fdev%2Ffake-emmc";
+        let response = exchange(
+            addr,
+            &format!(
+                "POST /erase HTTP/1.1\r\nHost: test\r\nAccept: text/html\r\n\
+                 Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            ),
+            body.as_bytes(),
+        );
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+        assert!(
+            response.contains("Dry run: /dev/fake-emmc was not erased."),
+            "{response}"
+        );
+        assert_eq!(wiped.lock().unwrap().len(), 2);
+
+        // The wrong method is refused with the allowed one named.
+        let response = exchange(addr, "GET /erase HTTP/1.1\r\n\r\n", b"");
+        assert!(response.starts_with("HTTP/1.1 405 "), "{response}");
+        assert!(response.contains("\r\nAllow: POST\r\n"), "{response}");
+        let response = exchange(
+            addr,
+            "POST /disks HTTP/1.1\r\nContent-Length: 0\r\n\r\n",
+            b"",
+        );
+        assert!(response.starts_with("HTTP/1.1 405 "), "{response}");
     }
 }

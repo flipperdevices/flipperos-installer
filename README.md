@@ -9,6 +9,9 @@ It can:
 - **Discover the running board** from the device tree (`/proc/device-tree`).
 - **Enumerate local storage** the RK3576 boot ROM can boot from (UFS, eMMC, SD)
   via sysfs.
+- **Inspect and erase storage**: show each discovered disk's model, size,
+  partitions and filesystems, and erase an SD card, eMMC or UFS device after an
+  explicit confirmation (see [Disk tools](#disk-tools)).
 - **Check a UFS target's logical units** against the Flipper provisioning scheme
   and offer to **reprovision** it — writing the Configuration Descriptor over the
   kernel's UFS BSG endpoint.
@@ -73,6 +76,8 @@ target, the profiles and the update bundle together (see
   per-frontend.
 - [`core::board`](src/core/board.rs) / [`core::storage`](src/core/storage.rs) /
   [`core::removable`](src/core/removable.rs) — discovery.
+- [`core::disk`](src/core/disk.rs) — disk information (partitions, filesystems)
+  and whole-disk erasure.
 - [`core::ufs`](src/core/ufs.rs) — UFS descriptors and attributes over the SCSI
   BSG endpoint (transport and wire format only);
   [`core::provision`](src/core/provision.rs) — the logical-unit scheme, the
@@ -290,6 +295,8 @@ curl -F target=/dev/sda -F profiles=Desktop,Router -F ufs=reprovision \
 | `POST`/`PUT /install` | Takes `target` (default: the current selection), `profiles` (default `all`) and `ufs` (`keep`, the default, or `reprovision`) with the bundle. Streams back the installation log as `text/plain`, ending in `status: done` or `status: failed: <reason>`. A request refused before the install starts gets a 4xx and `error: <reason>`: `409` when the installer is busy (still probing the hardware, or installing — but not merely looking for bundles of its own, which an upload does not wait for), `422` for a bundle or setting that cannot be installed — including a UFS target that does not match the provisioning scheme without `ufs=reprovision` — `507` when it does not fit. With `Expect: 100-continue` (which curl sends for large uploads) the query-string settings are checked before a byte of the bundle is sent. |
 | `GET /log` | The activity log; `?since=N` starts after line `N`, and it follows a running install to its end (`?follow=1`: until the client hangs up). |
 | `GET /status` | JSON: the installer's `version` and the commit it was built from (`revision`, `null` when unknown), phase, progress, board, MCU, devices, selection, `log_seq`, `can_reboot`, and `can_upload`, which says whether `/install` would take a bundle now — the thing to wait for before sending one. (`can_install` answers for the device's own menus, which also need a bundle selected there, so it stays false on an installer that found none of its own.) `ufs_needs_reprovision` says that the UFS device, factory-blank or selected as the target, does not match the provisioning scheme, so `/install` would refuse it without `ufs=reprovision`; it is `false` while nothing is known about the device, before it has been probed or while another target is selected. |
+| `GET /disks` | Every discovered disk with its model, size, partitions, filesystems, labels and mount points. JSON for scripts, a page with erase forms for browsers. |
+| `POST /erase` | Erase one whole storage device: `disk=<path>` names it and `confirm=<path>` must name the same disk. Only discovered eMMC, SD and UFS devices are accepted. Returns `erased <disk>` (or `dry run: <disk> was not erased`) as plain text, or a page for a browser. |
 | `POST /reboot` | Reboot into the installed system, once a real install is done. |
 
 A page from another site can use the same API if its origin is allowed.
@@ -311,6 +318,33 @@ its other frontends. `--no-web` leaves the port alone, `--usb-udc` picks a
 controller where there are several, and `--web-listen ADDR:PORT` serves the
 same page somewhere else (Ethernet, or a development host) without touching
 USB at all.
+
+## Disk tools
+
+Both frontends list the storage devices discovery found under **Device › Disks**
+and show each disk's kind, model, size, sector size, partitions and the
+filesystem on each (from `/proc/mounts`, the udev database, or the on-disk
+signature when neither knows it). The web frontend serves the same information
+at [`GET /disks`](#the-http-api).
+
+Erasing is limited to whole disks that discovery found and the RK3576 boot ROM
+can boot from: UFS (the Flipper One's internal storage), eMMC and SD cards. USB
+drives and every other block device on the system are never erased, and only
+the exact device node discovery listed is accepted, never a partition or a path
+typed by hand. Before anything is erased the operator has to confirm: the TUI
+and the GUI raise a prompt naming the disk (Cancel is the default button), and
+the web API requires `confirm=<disk>` to repeat the `disk=<disk>` parameter
+exactly (`POST /erase?disk=/dev/sda&confirm=/dev/sda`).
+
+The erase itself is the same step an installation starts with: the installer's
+own read-only media mounts on that disk are released, a disk anything else is
+using (mounted, swap, holder) is refused, and the disk must still be the one
+discovery saw (same path, kind, model and size), so a card swapped or a device
+re-enumerated under the same node is not wiped. It then runs `blkdiscard -f`
+on the whole disk and asks the kernel to drop the partition table. A device
+that does not support discard fails with that error rather than being zeroed.
+Like every destructive step this honours `--dry-run`: it logs the command and
+writes nothing.
 
 ## Update bundles
 

@@ -46,6 +46,10 @@ pub enum MenuKey {
     Snapshot,
     Mcu,
     Device,
+    /// Every disk discovery found, for info and erase.
+    Disks,
+    /// One disk's model, size, partitions and filesystems, and its erase action.
+    Disk(String),
     Profiles,
     Fetch,
 }
@@ -73,6 +77,8 @@ pub enum Action {
     UseCustomBuilds,
     /// Offer to rewrite a UFS target's logical units to the Flipper scheme.
     ReprovisionUfs(provision::Target),
+    /// Ask to confirm erasing one whole disk.
+    RequestErase(String),
     /// Placeholder rows: `(loading…)`, `(none found)`, `(failed: …)`.
     Inert,
 }
@@ -409,6 +415,8 @@ fn build(key: &MenuKey, state: &AppState) -> Level {
         MenuKey::Mcu => mcu(state),
         MenuKey::Snapshot => snapshot(state),
         MenuKey::Device => device(state),
+        MenuKey::Disks => disks(state),
+        MenuKey::Disk(path) => disk(state, path),
         MenuKey::Profiles => profiles(state),
         MenuKey::Fetch => fetch(state),
     }
@@ -849,6 +857,12 @@ fn device(state: &AppState) -> Level {
         items.push(item);
     }
 
+    // Disk information and erase live one level down, so the target list stays
+    // a list of targets and the summary keeps its five rows.
+    items.push(
+        MenuItem::plain("Disks\u{2026}", Action::Open(MenuKey::Disks)).with_detail("info, erase"),
+    );
+
     let mut level = level_of(
         MenuKey::Device,
         "Target device",
@@ -858,6 +872,77 @@ fn device(state: &AppState) -> Level {
     if level.items.is_empty() {
         level.items = vec![MenuItem::inert("(no targets found)")];
     }
+    level
+}
+
+/// Every disk discovery found: the entry point to disk information and erase.
+fn disks(state: &AppState) -> Level {
+    let items: Vec<MenuItem> = state
+        .devices
+        .iter()
+        .map(|d| {
+            let mark = if d.boot_rom_capable() { "" } else { "! " };
+            let name = if d.model.is_empty() {
+                format!("{mark}{} [{}]", d.path, d.kind.as_str())
+            } else {
+                format!("{mark}{} [{}] {}", d.path, d.kind.as_str(), d.model)
+            };
+            let mut item = MenuItem::plain(name, Action::Open(MenuKey::Disk(d.path.clone())))
+                .with_detail(d.human_size());
+            item.dim = !d.boot_rom_capable();
+            item
+        })
+        .collect();
+    let mut level = level_of(MenuKey::Disks, "Disks", LevelKind::Menu, items);
+    level.crumb = "Device \u{203a} Disks".to_string();
+    if level.items.is_empty() {
+        level.items = vec![MenuItem::inert("(no disks found)")];
+    }
+    level
+}
+
+/// One disk's facts and partitions, with the erase action at the end when the
+/// disk is a target this installer may erase.
+fn disk(state: &AppState, path: &str) -> Level {
+    let mut items = Vec::new();
+    match state.devices.iter().find(|d| d.path == path) {
+        None => items.push(MenuItem::inert(format!("{path} is no longer present"))),
+        Some(device) => {
+            match crate::core::disk::inspect(device, &crate::core::disk::Env::default()) {
+                Ok(info) => {
+                    for (text, detail) in info.rows() {
+                        items.push(MenuItem::inert(text).with_detail(detail));
+                    }
+                }
+                Err(e) => {
+                    // Still show what discovery knows when the live read failed.
+                    items.push(MenuItem::inert("Kind").with_detail(device.kind.as_str()));
+                    if !device.model.is_empty() {
+                        items.push(MenuItem::inert("Model").with_detail(device.model.clone()));
+                    }
+                    items.push(MenuItem::inert("Size").with_detail(device.human_size()));
+                    items.push(MenuItem::inert(format!("(disk details unavailable: {e})")));
+                }
+            }
+            if device.boot_rom_capable() {
+                items.push(
+                    MenuItem::plain("Erase disk\u{2026}", Action::RequestErase(path.to_string()))
+                        .with_detail("all data is lost"),
+                );
+            } else {
+                items.push(
+                    MenuItem::inert("Erase disk unavailable").with_detail("not eMMC, SD or UFS"),
+                );
+            }
+        }
+    }
+    let mut level = level_of(
+        MenuKey::Disk(path.to_string()),
+        &format!("Disk {path}"),
+        LevelKind::Menu,
+        items,
+    );
+    level.crumb = format!("Device \u{203a} Disks \u{203a} {path}");
     level
 }
 
@@ -1056,6 +1141,12 @@ fn perform(ctrl: &Arc<Controller>, action: &Action) -> Move {
             // Raises the confirmation prompt rather than doing anything: the
             // operator has to agree to what happens to the device.
             ctrl.request_reprovision(target.clone());
+            Move::Stay
+        }
+        Action::RequestErase(disk) => {
+            // Same rule: only the question is raised here, and nothing is
+            // erased until the operator confirms it.
+            ctrl.request_erase(disk);
             Move::Stay
         }
     }
@@ -1731,18 +1822,19 @@ mod tests {
         }];
         s.selection.target_device = Some("/dev/sda".into());
 
-        // No probe yet: just the device row, and no provisioning affordance to
-        // offer since there is nothing to say about it.
+        // No probe yet: the device row and the way to the disk tools, and no
+        // provisioning affordance to offer since there is nothing to say about it.
         let level = build(&MenuKey::Device, &s);
-        assert_eq!(level.items.len(), 1);
+        assert_eq!(level.items.len(), 2);
         assert!(level.items[0].details.is_none());
+        assert_eq!(level.items[1].action, Action::Open(MenuKey::Disks));
 
         // Once the probe lands, the selected UFS row gets a details popup and the
         // level gains the reprovisioning row, labelled with the verdict.
         let target = provision::Target::for_test("/dev/sda");
         s.ufs = Some(unprovisioned_status(target.clone()));
         let level = build(&MenuKey::Device, &s);
-        assert_eq!(level.items.len(), 2);
+        assert_eq!(level.items.len(), 3);
         assert_eq!(
             level.items[0].details,
             Some(DetailsTarget::Ufs("/dev/sda".into()))
@@ -1778,7 +1870,7 @@ mod tests {
         s.ufs = Some(unprovisioned_status(provision::Target::blank_for_test()));
 
         let level = build(&MenuKey::Device, &s);
-        assert_eq!(level.items.len(), 1, "{:?}", level.items);
+        assert_eq!(level.items.len(), 2, "{:?}", level.items);
         let row = &level.items[0];
         assert!(
             row.text.starts_with("Provision UFS"),
@@ -1837,5 +1929,144 @@ mod tests {
                 descriptor_write: true,
             }],
         }
+    }
+
+    #[test]
+    fn disks_level_lists_every_disk_and_opens_its_info() {
+        let mut s = state();
+        s.devices.push(StorageDevice {
+            path: "/dev/sda".into(),
+            kind: StorageKind::Usb,
+            model: "stick".into(),
+            size_bytes: 8 << 30,
+            removable: true,
+            logical_block_size: 512,
+        });
+        let level = build(&MenuKey::Disks, &s);
+        assert_eq!(level.crumb, "Device \u{203a} Disks");
+        assert_eq!(level.items.len(), 2);
+        assert_eq!(
+            level.items[0].action,
+            Action::Open(MenuKey::Disk("/dev/mmcblk0".into()))
+        );
+        assert!(!level.items[0].dim);
+        assert_eq!(level.items[0].detail, "32.0 GiB");
+        // A USB stick is listed and can be inspected, but flagged as no target.
+        assert!(level.items[1].dim);
+        assert!(level.items[1].text.starts_with("! "));
+        assert_eq!(
+            level.items[1].action,
+            Action::Open(MenuKey::Disk("/dev/sda".into()))
+        );
+
+        s.devices.clear();
+        let empty = build(&MenuKey::Disks, &s);
+        assert_eq!(empty.items.len(), 1);
+        assert_eq!(empty.items[0].action, Action::Inert);
+        assert!(empty.items[0].text.contains("no disks found"));
+    }
+
+    #[test]
+    fn a_disk_level_offers_erase_only_for_erasable_disks() {
+        // The host's sysfs does not know the fake eMMC, so the level falls back
+        // to what discovery knows and says why the live read failed.
+        let mut s = state();
+        s.devices.push(StorageDevice {
+            path: "/dev/sda".into(),
+            kind: StorageKind::Usb,
+            model: "stick".into(),
+            size_bytes: 8 << 30,
+            removable: true,
+            logical_block_size: 512,
+        });
+        let level = build(&MenuKey::Disk("/dev/mmcblk0".into()), &s);
+        assert_eq!(level.crumb, "Device \u{203a} Disks \u{203a} /dev/mmcblk0");
+        let erase = level.items.last().unwrap();
+        assert_eq!(erase.action, Action::RequestErase("/dev/mmcblk0".into()));
+        assert_eq!(erase.detail, "all data is lost");
+        assert!(!erase.dim);
+        // Model and size from discovery are still shown.
+        assert!(level
+            .items
+            .iter()
+            .any(|i| i.text == "Model" && i.detail == "eMMC"));
+        assert!(level
+            .items
+            .iter()
+            .any(|i| i.text == "Size" && i.detail == "32.0 GiB"));
+
+        // A USB stick gets no erase action.
+        let level = build(&MenuKey::Disk("/dev/sda".into()), &s);
+        let last = level.items.last().unwrap();
+        assert_eq!(last.action, Action::Inert);
+        assert!(last.text.contains("Erase disk unavailable"));
+
+        // A disk that vanished has nothing to erase either.
+        let level = build(&MenuKey::Disk("/dev/gone".into()), &s);
+        assert_eq!(level.items.len(), 1);
+        assert_eq!(level.items[0].action, Action::Inert);
+        assert!(level.items[0].text.contains("no longer present"));
+    }
+
+    #[test]
+    fn erasing_from_the_disk_level_asks_first_and_erases_only_on_confirm() {
+        let wiped = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = std::sync::Arc::clone(&wiped);
+        let ctrl = Controller::with_disk_wiper(crate::core::Config::default(), move |_, _, d| {
+            seen.lock().unwrap().push(d.path.clone());
+            Ok(())
+        });
+        ctrl.update_for_test(|s| {
+            s.phase = Phase::Ready;
+            s.devices = vec![StorageDevice {
+                path: "/dev/mmcblk0".into(),
+                kind: StorageKind::SdCard,
+                model: "SD32G".into(),
+                size_bytes: 32 << 30,
+                removable: true,
+                logical_block_size: 512,
+            }];
+        });
+        let level = build(&MenuKey::Disk("/dev/mmcblk0".into()), &ctrl.snapshot());
+        let erase = level
+            .items
+            .iter()
+            .position(|i| i.action == Action::RequestErase("/dev/mmcblk0".into()))
+            .expect("erase row");
+
+        // Activating the row only raises the question.
+        assert_eq!(activate(&ctrl, &level, erase), Move::Stay);
+        let prompt = ctrl.snapshot().prompt.expect("erase prompt");
+        assert_eq!(
+            prompt.kind,
+            PromptKind::EraseDisk {
+                disk: "/dev/mmcblk0".into()
+            }
+        );
+        assert!(
+            prompt.lines[0].contains("ALL DATA ON /dev/mmcblk0"),
+            "{prompt:?}"
+        );
+        assert!(
+            wiped.lock().unwrap().is_empty(),
+            "nothing before the answer"
+        );
+
+        // Declining leaves the card alone.
+        ctrl.dismiss_prompt();
+        assert!(ctrl.snapshot().prompt.is_none());
+        assert!(wiped.lock().unwrap().is_empty());
+
+        // Confirming erases exactly the disk that was asked about.
+        activate(&ctrl, &level, erase);
+        ctrl.confirm_prompt();
+        for _ in 0..200 {
+            if ctrl.snapshot().phase == Phase::Ready && !wiped.lock().unwrap().is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(*wiped.lock().unwrap(), ["/dev/mmcblk0"]);
+        assert_eq!(ctrl.snapshot().phase, Phase::Ready);
     }
 }
